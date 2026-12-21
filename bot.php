@@ -1,6 +1,6 @@
 <?php
 define('KZM_WEBHOOK_ENTRY',true);
-include_once 'config.php';
+include_once __DIR__.'/config.php';
 // === KZM REWARDS MODULE BEGIN ===
 // KZM Rewards — included by bot.php, not a standalone webhook.
 if (!defined('KZM_WEBHOOK_ENTRY')) exit;
@@ -16,6 +16,9 @@ function kzmRSettings($refresh=false) {
         $rows=kzmRRows('SELECT * FROM kzm_reward_settings WHERE id=1');
         if (count($rows)!==1) throw new RuntimeException('KZM rewards settings missing; first-run migration required');
         $next=array_map('intval',$rows[0]);
+        // The default also permits the menu to render during the one-time V2 migration.
+        $next['customer_unit']=max(1,min(2147483647,(int)($next['customer_unit']??100000)));
+        $next['customer_window_days']=max(1,min(365,(int)($next['customer_window_days']??30)));
         // Missing setting means fixed partner discounts; no schema migration.
         $flag=kzmRRows("SELECT value FROM setting WHERE type='KZM_REWARD_AGENT_CLUB' ORDER BY id DESC LIMIT 1");
         $next['agent_club']=(int)(($flag[0]['value']??'0')==='1');
@@ -31,9 +34,77 @@ function kzmRFixedAgent($u,$cfg=null) {
 }
 function kzmRBound($v,$max=50) { return max(0,min($max,(int)$v)); }
 function kzmRMoney($v) { return number_format((int)$v).' تومان'; }
+// Integer fixed-point: 100,000 units = one percentage point.
+// Exact at the default ratio (5% per 100,000 toman), including fractional rates.
+function kzmRScale() { return 100000; }
+function kzmRPercent($units) {
+    $units=max(0,(int)$units);
+    $scale=kzmRScale();
+    $whole=intdiv($units,$scale);
+    $fraction=$units%$scale;
+    return (string)$whole.($fraction ? '.'.rtrim(str_pad((string)$fraction,5,'0',STR_PAD_LEFT),'0') : '');
+}
+function kzmRCeilDiv($n,$d) {
+    return intdiv($n,$d)+(($n%$d)!==0?1:0);
+}
+function kzmRCustomerUnits($spend,$cfg,$cap=50) {
+    $step=kzmRBound($cfg['customer_step'])*kzmRScale();
+    $unit=max(1,(int)($cfg['customer_unit']??100000));
+    $limit=kzmRBound($cap)*kzmRScale();
+    if (empty($cfg['customer_enabled']) || $step===0 || $limit===0 || $spend<=0) return 0;
+    // Clamp before multiplication; stays within 64-bit integer bounds even for very large totals.
+    $need=kzmRCeilDiv($limit*$unit,$step);
+    if ($spend >= $need) return $limit;
+    return min($limit,intdiv((int)$spend*$step,$unit));
+}
+function kzmRWindow($cfg,$agent=false) {
+    return max(1,min(365,(int)($agent?$cfg['window_days']:($cfg['customer_window_days']??30))));
+}
+function kzmRMinAmount($cfg,$agent=false) {
+    // All positive customer service purchases count. Preserve the existing partner minimum.
+    return $agent ? max(0,(int)$cfg['min_amount']) : 0;
+}
+function kzmRNetAtUnits($gross,$units) {
+    return $gross-intdiv($gross*$units,100*kzmRScale());
+}
+function kzmRCustomerProgress($r,$spend,$cfg) {
+    if ($r['agent'] || !$cfg['customer_enabled'] || $cfg['customer_step']<=0 || $r['cap']<=0) return [];
+    $capUnits=$r['cap']*kzmRScale();
+    $rateUnits=$r['rate_units'];
+    $filled=min(10,intdiv(10*$rateUnits,$capUnits));
+    $lines=['📈 مسیر تا سقف تخفیف: '.str_repeat('🟩',$filled).str_repeat('⬜',10-$filled).' <b>'.$r['rate'].'٪ از '.$r['cap'].'٪</b>'];
+    if ($rateUnits >= $capUnits) {
+        $lines[]='🏆 تبریک! به سقف تخفیف باشگاه رسیده‌اید.';
+        return $lines;
+    }
+    $step=$cfg['customer_step']*kzmRScale();
+    $unit=$cfg['customer_unit'];
+    $target=min($capUnits,(intdiv($rateUnits,5*kzmRScale())+1)*5*kzmRScale());
+    $targetSpend=kzmRCeilDiv($target*$unit,$step);
+    $capSpend=kzmRCeilDiv($capUnits*$unit,$step);
+    $lines[]='🎯 تا تخفیف '.kzmRPercent($target).'٪: <b>'.kzmRMoney(max(0,$targetSpend-(int)$spend)).'</b> خرید مؤثر دیگر';
+    if($target<$capUnits) $lines[]='👑 تا سقف '.$r['cap'].'٪: '.kzmRMoney(max(0,$capSpend-(int)$spend)).' خرید مؤثر دیگر';
+    return $lines;
+}
+// The preview is informational only; payment always uses the persisted invoice.
+function kzmRInvoiceEarnText($net) {
+    global $userInfo,$from_id;
+    $net=(int)$net;
+    if($net<=0 || (int)($userInfo['is_agent']??0)===1 || kzmIsManager()) return '';
+    try {
+        $cfg=kzmRSettings();
+        if(!$cfg['customer_enabled'] || $cfg['customer_step']<=0 || $cfg['customer_cap']<=0) return '';
+        $stats=kzmRStats($from_id,$cfg,false);
+        $current=kzmRCustomerUnits($stats['spend'],$cfg,$cfg['customer_cap']);
+        $projected=kzmRCustomerUnits((int)$stats['spend']+$net,$cfg,$cfg['customer_cap']);
+        if($current >= $cfg['customer_cap']*kzmRScale())
+            return "\n\n🏆 در سقف تخفیف باشگاه هستید؛ این خرید هم در سوابق مؤثر ثبت می‌شود.";
+        return "\n\n🎁 پس از تکمیل خرید، تخفیف عمومی شما می‌تواند از ".kzmRPercent($current)."٪ به ".kzmRPercent($projected)."٪ برسد (در صورت ثابت ماندن بازه خرید و تنظیمات).";
+    } catch(Throwable $e) { error_log('KZM reward invoice preview: '.$e->getMessage()); return ''; }
+}
 function kzmRInvoiceText($gross,$net) {
     $gross=(int)$gross;$net=(int)$net;
-    return "\n\n🏷 قیمت اصلی: ".kzmRMoney($gross)."\n🎁 تخفیف: ".kzmRMoney(max(0,$gross-$net))."\n💳 مبلغ نهایی: ".kzmRMoney($net);
+    return "\n\n🏷 قیمت اصلی: ".kzmRMoney($gross)."\n🎁 تخفیف: ".kzmRMoney(max(0,$gross-$net))."\n💳 مبلغ نهایی: ".kzmRMoney($net).kzmRInvoiceEarnText($net);
 }
 function kzmREscape($v) { return htmlspecialchars((string)$v,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8'); }
 function kzmRKind($type) {
@@ -42,15 +113,15 @@ function kzmRKind($type) {
     if (preg_match('/^INCREASE_(DAY|VOLUME)_\d+_\d+$/D',$type,$m)) return strtolower($m[1]);
     return null;
 }
-function kzmRStats($uid,$cfg) {
-    $cutoff=time()-max(1,$cfg['window_days'])*86400;
+function kzmRStats($uid,$cfg,$agent=false) {
+    $cutoff=time()-kzmRWindow($cfg,$agent)*86400;
     return kzmRRows("SELECT COUNT(*) AS n,
         COALESCE(SUM(amount),0) AS spend,
         COALESCE(SUM(kind IN ('buy','renew')),0) AS main_count,
         COALESCE(SUM(kind IN ('day','volume')),0) AS extra_count,
         MIN(UNIX_TIMESTAMP(completed_at)) AS oldest
         FROM kzm_reward_sales WHERE user_id=? AND completed_at>FROM_UNIXTIME(?)
-        AND voided_at IS NULL AND amount>0 AND amount>=?",'sii',(string)$uid,$cutoff,$cfg['min_amount'])[0];
+        AND voided_at IS NULL AND amount>0 AND amount>=?",'sii',(string)$uid,$cutoff,kzmRMinAmount($cfg,$agent))[0];
 }
 function kzmRBase($u,$cfg,$plan=0,$server=0) {
     global $botState;
@@ -71,7 +142,7 @@ function kzmRCalc($u,$stats,$cfg,$plan=0,$server=0,$planCap=50) {
     $base=kzmRBase($u,$cfg,$plan,$server);
     // Club-only caps and earned bonuses must never alter a fixed partner rate.
     if (kzmRFixedAgent($u,$cfg)) {
-        return ['agent'=>true,'base'=>$base,'bonus'=>0,'rate'=>$base,'tier'=>0,'next'=>null,'cap'=>$base];
+        return ['agent'=>true,'base'=>$base,'bonus'=>'0','rate'=>(string)$base,'rate_units'=>$base*kzmRScale(),'tier'=>0,'next'=>null,'cap'=>$base,'spend'=>(int)$stats['spend']];
     }
     $bonus=0;$tier=0;$next=null;
     if ($agent) {
@@ -82,12 +153,15 @@ function kzmRCalc($u,$stats,$cfg,$plan=0,$server=0,$planCap=50) {
         if ($cfg['agent_enabled']) $bonus=$tier*$cfg['agent_step'];
         // Global cap limits bonus, not an already granted higher individual base.
         $cap=max($base,kzmRBound($cfg['agent_cap']));
+        $bonusUnits=$bonus*kzmRScale();
     } else {
-        if ($cfg['customer_enabled']) $bonus=(int)$stats['main_count']*$cfg['customer_step']+(int)$stats['extra_count']*$cfg['extra_step'];
         $cap=kzmRBound($cfg['customer_cap']);
+        $bonusUnits=kzmRCustomerUnits($stats['spend'],$cfg,$cap);
     }
-    $rate=min(50,kzmRBound($planCap),$cap,$base+$bonus);
-    return ['agent'=>$agent,'base'=>$base,'bonus'=>max(0,$rate-$base),'rate'=>$rate,'tier'=>$tier,'next'=>$next,'cap'=>min(50,$cap,kzmRBound($planCap))];
+    $cap=min(50,$cap,kzmRBound($planCap));
+    $rateUnits=min($cap*kzmRScale(),$base*kzmRScale()+$bonusUnits);
+    return ['agent'=>$agent,'base'=>$base,'bonus'=>kzmRPercent(max(0,$rateUnits-$base*kzmRScale())),
+        'rate'=>kzmRPercent($rateUnits),'rate_units'=>$rateUnits,'tier'=>$tier,'next'=>$next,'cap'=>$cap,'spend'=>(int)$stats['spend']];
 }
 function kzmRPlanCap($plan) {
     static $caps=null;
@@ -100,20 +174,20 @@ function kzmRPlanCap($plan) {
     }
     return $caps[$plan]??50;
 }
-function kzmRRate($plan=0,$server=0) {
+function kzmRRateUnits($plan=0,$server=0) {
     global $userInfo,$from_id;
     static $cfg=null,$stats=null;
     try {
         if ($cfg===null) $cfg=kzmRSettings();
-        if (kzmRFixedAgent($userInfo,$cfg)) return kzmRBase($userInfo,$cfg,(int)$plan,(int)$server);
-        if ($stats===null) $stats=kzmRStats($from_id,$cfg);
-        return kzmRCalc($userInfo,$stats,$cfg,(int)$plan,(int)$server,kzmRPlanCap($plan))['rate'];
+        if (kzmRFixedAgent($userInfo,$cfg)) return kzmRBase($userInfo,$cfg,(int)$plan,(int)$server)*kzmRScale();
+        if ($stats===null) $stats=kzmRStats($from_id,$cfg,(int)($userInfo['is_agent']??0)===1);
+        return kzmRCalc($userInfo,$stats,$cfg,(int)$plan,(int)$server,kzmRPlanCap($plan))['rate_units'];
     } catch (Throwable $e) { error_log('KZM rewards quote: '.$e->getMessage()); kzmStop('محاسبه قیمت موقتاً ممکن نیست؛ لطفاً دوباره تلاش کنید.'); }
 }
 function kzmRPrice($gross,$plan=0,$server=0) {
     $gross=(int)$gross;
     if ($gross<0 || $gross>2147483647) kzmStop('مبلغ سفارش خارج از محدوده مجاز است.');
-    return $gross-intdiv($gross*kzmRRate($plan,$server),100);
+    return kzmRNetAtUnits($gross,kzmRRateUnits($plan,$server));
 }
 // Called in the SAME transaction as completed payment. No reward for wallet credits,
 // failed/review-required orders or zero-value services. Unique pay_id prevents duplicates.
@@ -124,6 +198,7 @@ function kzmRRequireSchema() {
     foreach(['kzm_reward_sales','kzm_reward_settings','kzm_reward_plan_caps','kzm_reward_audit','discounts'] as $name)
         if(($engines[$name]??'')!=='INNODB')throw new RuntimeException('KZM rewards schema not ready: '.$name);
     kzmRSettings();
+    kzmRRows('SELECT customer_unit,customer_window_days FROM kzm_reward_settings LIMIT 0');
     kzmRRows('SELECT kzm_reward_gross FROM pays LIMIT 0');
     kzmRRows('SELECT pay_id,user_id,kind,is_agent,gross,amount,completed_at,actual_cost,voided_at FROM kzm_reward_sales LIMIT 0');
 }
@@ -169,9 +244,8 @@ function kzmRCoupon($rowId,$code,$expectedType) {
         // Respect the original service plan's cap for renewal invoices as well.
         $plan=(int)$p['plan_id'];
         if ($expectedType==='RENEW_ACCOUNT') {
-            $o=kzmRRows('SELECT fileid FROM orders_list WHERE id=? AND userid=?','is',$plan,(string)$from_id);
-            if(count($o)!==1)throw new DomainException('سرویس معتبر نیست.');
-            $plan=(int)$o[0]['fileid'];
+            $o=kzmSvcOrder($plan,$from_id);
+            $plan=kzmRenewPlanId($p,$o);
         }
         $cfg=kzmRSettings();
         $cap=min(50,kzmRPlanCap($plan),(int)($GLOBALS['userInfo']['is_agent']??0)===1?max($cfg['agent_cap'],kzmRBase($GLOBALS['userInfo'],$cfg,$plan)):$cfg['customer_cap']);
@@ -195,7 +269,7 @@ function kzmRLevel($r,$cfg) {
         return $names[$r['tier']];
     }
     $names=['👤 عادی','🥉 برنزی','🥈 نقره‌ای','🥇 طلایی','💎 الماسی','💠 پلاتینیوم','🔥 ویژه','⭐ VIP','🌟 VIP Plus','👑 Royal','🏆 Elite'];
-    return $names[min(10,intdiv($r['rate'],5))];
+    return $names[min(10,intdiv($r['rate_units'],5*kzmRScale()))];
 }
 // Public leaderboard: display name only; no numeric ID, username or telephone.
 function kzmRDisplayName($value,$limit=40) {
@@ -247,17 +321,17 @@ function kzmRLeaderboard($agent,$cfg) {
     if ($agent && empty($cfg['agent_club'])) return [];
     // One windowed aggregate, not a query per member. Only current eligible,
     // non-banned users; duplicates in legacy users are collapsed by minimum id.
-    $cutoff=time()-max(1,$cfg['window_days'])*86400;
+    $cutoff=time()-kzmRWindow($cfg,$agent)*86400;
     $rows=kzmRRows("SELECT u.userid,u.name,u.is_agent,u.discount_percent,a.n,a.spend,a.main_count,a.extra_count
         FROM (SELECT user_id,COUNT(*) n,SUM(amount) spend,SUM(kind IN ('buy','renew')) main_count,
         SUM(kind IN ('day','volume')) extra_count FROM kzm_reward_sales
         WHERE completed_at>FROM_UNIXTIME(?) AND voided_at IS NULL AND amount>0 AND amount>=? GROUP BY user_id) a
         JOIN users u ON u.id=(SELECT MIN(x.id) FROM users x WHERE x.userid=a.user_id)
-        WHERE (u.is_agent=1)=? AND u.step<>'banned' AND u.isAdmin=0 AND u.userid<>?",'iiis',$cutoff,$cfg['min_amount'],$agent?1:0,(string)$admin);
+        WHERE (u.is_agent=1)=? AND u.step<>'banned' AND u.isAdmin=0 AND u.userid<>?",'iiis',$cutoff,kzmRMinAmount($cfg,$agent),$agent?1:0,(string)$admin);
     foreach($rows as &$row)$row['r']=kzmRCalc($row,$row,$cfg);
     unset($row);
     usort($rows,static function($a,$b)use($agent){
-        if(!$agent && $a['r']['rate']!==$b['r']['rate']) return $b['r']['rate']<=>$a['r']['rate'];
+        if(!$agent && $a['r']['rate_units']!==$b['r']['rate_units']) return $b['r']['rate_units']<=>$a['r']['rate_units'];
         return ((int)$b['spend']<=>(int)$a['spend']) ?: ((int)$b['n']<=>(int)$a['n']) ?: strcmp($a['userid'],$b['userid']);
     });
     return $rows;
@@ -268,25 +342,45 @@ function kzmRClub($agentBoard=null) {
     $manager=kzmRPrivateManager();
     if (kzmRFixedAgent($userInfo,$cfg) && !$manager) kzmStop('باشگاه همکاران غیرفعال است؛ تخفیف اختصاصی شما ثابت است.');
     if ($agentBoard===true && empty($cfg['agent_club'])) kzmStop('رتبه‌بندی همکاران غیرفعال است.');
-    $stats=kzmRStats($from_id,$cfg);
+    $stats=kzmRStats($from_id,$cfg,(int)($userInfo['is_agent']??0)===1);
     $r=kzmRCalc($userInfo,$stats,$cfg);
+    $window=kzmRWindow($cfg,$r['agent']);
     $board=$agentBoard===null?($r['agent'] && !empty($cfg['agent_club'])):$agentBoard;
     $ranked=kzmRLeaderboard($board,$cfg);
     $rank=null;foreach($ranked as $i=>$row)if((string)$row['userid']===(string)$from_id){$rank=$i+1;break;}
     $lines=['<b>🎁 باشگاه مشتریان | KZM REWARDS</b>','━━━━━━━━━━━━━━',
         'سطح شما: <b>'.kzmRLevel($r,$cfg).'</b>',
         '💚 تخفیف فعال خرید بعدی: <b>'.$r['rate'].'٪</b>',
-        '▫️ پایه: '.$r['base'].'٪ | پاداش عملکرد: '.$r['bonus'].'٪',
         '🛒 سفارش واجد شرایط: '.number_format((int)$stats['n']),
-        '💳 خرید واجد شرایط '.$cfg['window_days'].' روز اخیر: '.kzmRMoney($stats['spend'])];
-    if ($r['agent'] && $cfg['agent_enabled'] && $r['next']!==null && $r['rate']<$r['cap']) $lines[]='🎯 تا سطح بعدی: '.kzmRMoney($r['next']);
-    elseif (!$r['agent'] && $cfg['customer_enabled'] && $r['rate']<$r['cap']) $lines[]='🎯 خرید/تمدید بعدی: +'.min($cfg['customer_step'],$r['cap']-$r['rate']).' واحد درصد';
+        '💳 خرید مؤثر '.$window.' روز اخیر: <b>'.kzmRMoney($stats['spend']).'</b>'];
+    if ($r['agent']) {
+        $lines[]='▫️ پایه: '.$r['base'].'٪ | پاداش عملکرد: '.$r['bonus'].'٪';
+        if ($cfg['agent_enabled'] && $r['next']!==null && $r['rate']<$r['cap']) $lines[]='🎯 تا سطح بعدی: '.kzmRMoney($r['next']);
+    } elseif ($cfg['customer_enabled'] && $cfg['customer_step']>0) {
+        $lines[]='💎 هر '.kzmRMoney($cfg['customer_unit']).' خرید موفق = '.$cfg['customer_step'].' واحد درصد تخفیف؛ به‌صورت تناسبی.';
+        $lines=array_merge($lines,kzmRCustomerProgress($r,$stats['spend'],$cfg));
+        $lines[]='✅ خرید، تمدید و افزایش حجم یا زمان با کیف پول یا کارت‌به‌کارت مشمول‌اند؛ شارژ کیف پول خیر.';
+    } else {
+        $lines[]='ℹ️ پاداش خرید در حال حاضر غیرفعال است.';
+    }
     if ($stats['oldest']) {
-        $expiry=(int)$stats['oldest']+$cfg['window_days']*86400;
+        $expiry=(int)$stats['oldest']+$window*86400;
         $remaining=max(0,$expiry-time());
         $lines[]='⏳ نزدیک‌ترین خروج خرید از بازه: '.floor($remaining/86400).' روز و '.floor(($remaining%86400)/3600).' ساعت';
     }
+    if(!$r['agent'] && $r['rate_units']>0) $lines[]='💰 صرفه‌جویی روی خرید ۱۰۰ هزار تومانی: '.kzmRMoney(100000-kzmRNetAtUnits(100000,$r['rate_units']));
     $lines[]='ℹ️ درصد عمومی؛ سقف یا تخفیف اختصاصی پلن ممکن است متفاوت باشد.';
+    if ($agentBoard===null) {
+        $lines[]='━━━━━━━━━━━━━━';
+        $lines[]='🏅 رتبه شما در جدول '.($board?'همکاران':'مشتریان').': '.($rank===null?'—':$rank);
+        $keys=[];
+        if(!$r['agent']) $keys[]=[['🛒 خرید اکانت جدید','buySubscription']];
+        $keys[]=[['📜 سوابق خرید مؤثر','kzmRHistory'],['🔄 بروزرسانی','kzmRClub']];
+        $keys[]=[['🏆 ۲۰ مشتری برتر','kzmRBoard0']];
+        if(!empty($cfg['agent_club'])) $keys[]=[['🤝 ۲۰ همکار برتر','kzmRBoard1']];
+        $keys[]=[['🔙 بازگشت به منوی اصلی','mainMenu']];
+        kzmRDisplay(implode("\n",$lines),$keys);return;
+    }
     $lines[]='━━━━━━━━━━━━━━';
     $lines[]='<b>🏆 ۲۰ '.($board?'همکار':'مشتری').' برتر</b>';
     $lines[]='رتبه شما در این جدول: '.($rank===null?'—':$rank);
@@ -309,7 +403,7 @@ function kzmRClub($agentBoard=null) {
     $switchBoard=[['👥 ۲۰ مشتری برتر','kzmRBoard0']];
     if (!empty($cfg['agent_club'])) $switchBoard[]=['🤝 ۲۰ همکار برتر','kzmRBoard1'];
     $keys[]=$switchBoard;
-    $keys[]=[['📜 سوابق پاداش من','kzmRHistory'],['🔄 بروزرسانی','kzmRBoard'.($board?1:0)]];
+    $keys[]=[['🔙 باشگاه من','kzmRClub'],['🔄 بروزرسانی','kzmRBoard'.($board?1:0)]];
     $keys[]=[['🔙 بازگشت به منوی اصلی','mainMenu']];
     kzmRDisplay(implode("\n",$lines),$keys);
 }
@@ -317,14 +411,18 @@ function kzmRHistory() {
     global $from_id,$userInfo;
     $cfg=kzmRSettings();
     if (kzmRFixedAgent($userInfo,$cfg) && !kzmRPrivateManager()) kzmStop('باشگاه همکاران غیرفعال است؛ تخفیف اختصاصی شما ثابت است.');
-    $rows=kzmRRows('SELECT * FROM kzm_reward_sales WHERE user_id=? ORDER BY completed_at DESC,pay_id DESC LIMIT 10','s',(string)$from_id);
+    $window=kzmRWindow($cfg,(int)($userInfo['is_agent']??0)===1);
+    $rows=kzmRRows('SELECT *,UNIX_TIMESTAMP(completed_at) AS completed_epoch FROM kzm_reward_sales WHERE user_id=? ORDER BY completed_at DESC,pay_id DESC LIMIT 10','s',(string)$from_id);
     $lines=['<b>📜 آخرین ۱۰ خرید ثبت‌شده</b>'];
     $labels=['buy'=>'خرید','renew'=>'تمدید','day'=>'افزایش زمان','volume'=>'افزایش حجم'];
     foreach($rows as $row) {
         $lines[]='━━━━━━━━━━━━━━';
         $lines[]='🧾 #'.$row['pay_id'].' | '.$labels[$row['kind']].' | '.kzmRMoney($row['amount']);
         if($row['gross']!==null)$lines[]='تخفیف: '.kzmRMoney(max(0,$row['gross']-$row['amount']));
-        $lines[]=$row['completed_at'].' | '.($row['voided_at']?'لغو پاداش':'ثبت‌شده');
+        $active=empty($row['voided_at']) && (int)$row['completed_epoch']>time()-$window*86400
+            && (int)$row['amount']>0 && (int)$row['amount']>=kzmRMinAmount($cfg,(int)($userInfo['is_agent']??0)===1);
+        $lines[]=$row['completed_at'].' | '.($row['voided_at']?'⛔ لغو پاداش':($active?'🟢 داخل بازه خرید مؤثر':'⚪ خارج از شرایط فعلی'));
+        if($active) $lines[]='⏳ اعتبار در محاسبه تا '.kzmREscape((new DateTimeImmutable('@'.((int)$row['completed_epoch']+$window*86400)))->setTimezone(new DateTimeZone('Asia/Tehran'))->format('Y-m-d H:i'));
     }
     if(!$rows)$lines[]='هنوز خرید موفق ثبت نشده است.';
     kzmRDisplay(implode("\n",$lines),[[['🔙 بازگشت به باشگاه','kzmRClub']]]);
@@ -333,14 +431,15 @@ function kzmRAdminFields() {
     return [
         'customer_enabled'=>['فعال بودن پاداش مشتری',0,1],
         'agent_enabled'=>['فعال بودن پاداش همکار',0,1],
-        'window_days'=>['بازه شناور (روز)',1,365],
-        'customer_step'=>['پاداش خرید و تمدید (درصد)',0,50],
-        'extra_step'=>['پاداش افزایش حجم و زمان (درصد)',0,50],
+        'customer_window_days'=>['بازه شناور مشتری (روز)',1,365],
+        'window_days'=>['بازه شناور همکار (روز)',1,365],
+        'customer_unit'=>['مبلغ مبنای پاداش مشتری (تومان)',1,2147483647],
+        'customer_step'=>['درصد پاداش به‌ازای مبلغ مبنا',0,50],
         'customer_cap'=>['سقف مشتری (درصد)',0,50],
         'agent_base'=>['حداقل پایه عمومی همکاری (درصد)',0,50],
         'agent_step'=>['پاداش هر سطح همکاری (درصد)',0,50],
         'agent_cap'=>['سقف عمومی همکار (درصد)',0,50],
-        'min_amount'=>['حداقل مبلغ واجد شرایط (تومان)',0,2147483647],
+        'min_amount'=>['حداقل خرید واجد شرایط همکار (تومان)',0,2147483647],
         'tier1'=>['آستانه سطح برنزی',1,2147483647],
         'tier2'=>['آستانه سطح نقره‌ای',1,2147483647],
         'tier3'=>['آستانه سطح طلایی',1,2147483647],
@@ -376,9 +475,10 @@ function kzmRAdmin($edit=true) {
     kzmRDisplay("<b>⚙️ مدیریت باشگاه و همکاری</b>\n━━━━━━━━━━━━━━\n".
         'پاداش مشتری: '.($c['customer_enabled']?'فعال':'خاموش')."\n".
         'باشگاه همکاران: '.($c['agent_club']?'فعال':'غیرفعال؛ تخفیف اختصاصی ثابت')."\n".
-        'بازه: '.$c['window_days'].' روز | سقف مشتری: '.$c['customer_cap']."٪\n".
-        ($c['agent_club']?'حداقل پایه عمومی همکار: '.$c['agent_base'].'٪ | سقف عمومی: '.$c['agent_cap']:'پایه پیش‌فرض همکار بدون درصد اختصاصی: '.$c['agent_base'])."٪\n".
-        'حداقل خرید: '.kzmRMoney($c['min_amount']),[
+        'بازه مشتری: '.$c['customer_window_days'].' روز | سقف مشتری: '.$c['customer_cap']."٪\n".
+        ($c['agent_club']?'بازه همکار: '.$c['window_days'].' روز | حداقل پایه عمومی همکار: '.$c['agent_base'].'٪ | سقف عمومی: '.$c['agent_cap']:'پایه پیش‌فرض همکار بدون درصد اختصاصی: '.$c['agent_base'])."٪\n".
+        'فرمول مشتری: هر '.kzmRMoney($c['customer_unit']).' = '.$c['customer_step']."٪ (تناسبی)\n".
+        'حداقل خرید مشتری: ندارد | همکار: '.kzmRMoney($c['min_amount']),[
         [kzmRAgentClubButton($c)],
         array_merge([['📊 گزارش مالی','kzmRFinance30']],$c['agent_club']?[['🏆 رتبه‌بندی همکاران','kzmRAdminRank1']]:[]),
         [['👥 رتبه‌بندی مشتریان','kzmRAdminRank0'],['🔎 جستجوی کاربر','kzmRFind']],
@@ -446,7 +546,7 @@ function kzmRAdminRank($agent) {
     $cfg=kzmRSettings();
     if ($agent && empty($cfg['agent_club'])) kzmStop('رتبه‌بندی همکاران غیرفعال است.');
     $rows=kzmRLeaderboard($agent,$cfg);
-    $lines=['<b>🏆 '.$cfg['window_days'].' روز اخیر | '.($agent?'۲۰ همکار برتر':'۲۰ مشتری برتر').'</b>'];
+    $lines=['<b>🏆 '.kzmRWindow($cfg,$agent).' روز اخیر | '.($agent?'۲۰ همکار برتر':'۲۰ مشتری برتر').'</b>'];
     $keys=[];
     foreach(array_slice($rows,0,20) as $i=>$row){
         $name=kzmREscape(kzmRDisplayName($row['name']));
@@ -467,7 +567,7 @@ function kzmRFindUser($uid,$edit=true,$back='kzmRAdmin') {
     if(!preg_match('/^[1-9][0-9]{0,18}$/D',(string)$uid))throw new DomainException('شناسه کاربر معتبر نیست.');
     $users=kzmRRows('SELECT userid,name,username,phone,wallet,date,is_agent,discount_percent,agent_date,isAdmin,step FROM users WHERE userid=?','s',(string)$uid);
     if(count($users)!==1)throw new DomainException('کاربر یکتا یافت نشد؛ اطلاعات مالی قابل نمایش نیست.');
-    $u=$users[0];$cfg=kzmRSettings();$st=kzmRStats($uid,$cfg);$r=kzmRCalc($u,$st,$cfg);
+    $u=$users[0];$cfg=kzmRSettings();$st=kzmRStats($uid,$cfg,(int)$u['is_agent']===1);$r=kzmRCalc($u,$st,$cfg);
     $services=kzmRRows('SELECT COUNT(*) AS total,COALESCE(SUM(status=1 AND expire_date>?),0) AS valid_count FROM orders_list WHERE userid=?','is',time(),(string)$uid)[0];
     $sales=kzmRRows("SELECT COUNT(*) AS total,COALESCE(SUM(amount),0) AS paid,
         COALESCE(SUM(CASE WHEN gross IS NOT NULL AND gross>=amount THEN gross-amount ELSE 0 END),0) AS savings,
@@ -494,7 +594,7 @@ function kzmRFindUser($uid,$edit=true,$back='kzmRAdmin') {
         '━━━━━━━━━━━━━━','<b>🎁 وضعیت پاداش</b>',
         'سطح: '.kzmRLevel($r,$cfg),
         'پایه: '.$r['base'].'٪ | پاداش: '.$r['bonus'].'٪ | نهایی: <b>'.$r['rate'].'٪</b>',
-        'خرید '.$cfg['window_days'].' روز اخیر: '.kzmRMoney($st['spend']).' | '.$st['n'].' سفارش',
+        'خرید '.kzmRWindow($cfg,$r['agent']).' روز اخیر: '.kzmRMoney($st['spend']).' | '.$st['n'].' سفارش',
         '📦 سرویس‌های ثبت‌شده: '.$services['total'].' | دارای اعتبار زمانی: '.$services['valid_count'],
         '━━━━━━━━━━━━━━','<b>📊 فروش‌های قطعی ثبت‌شده در باشگاه</b>',
         'تعداد: '.$sales['total'].' | مبلغ پرداختی: '.kzmRMoney($sales['paid']),
@@ -526,7 +626,12 @@ function kzmRCouponMenu($p,$notice) {
         if(($botState[$state]??'')==='on')$keys[]=[['text'=>$buttonValues[$v[0]],'callback_data'=>$v[1].$hash]];
     }
     $keys[]=[['text'=>'🔙 بازگشت به منوی اصلی','callback_data'=>'mainMenu']];
-    sendMessage(kzmREscape($notice)."\n\n💰 مبلغ قابل پرداخت: <b>".$price.'</b>',json_encode(['inline_keyboard'=>$keys],JSON_UNESCAPED_UNICODE),'HTML');
+    if($p['type']==='RENEW_ACCOUNT'){
+        $o=kzmSvcOrder($p['plan_id'],$p['user_id']);
+        $selected=kzmRenewSnapshotOrStop($p,$o);
+        $notice.="\nسرویس: ".$o['remark']."\nپلن: ".$selected['title']." | ".$selected['volume']." گیگ / ".$selected['days']." روز";
+    }
+    sendMessage(kzmREscape($notice)."\n\n💰 مبلغ قابل پرداخت: <b>".$price.'</b>'.kzmRInvoiceEarnText($p['price']),json_encode(['inline_keyboard'=>$keys],JSON_UNESCAPED_UNICODE),'HTML');
 }
 function kzmRDispatch() {
     global $text,$from_id,$chat_id,$chat_type,$userInfo,$buttonValues,$cancelKey,$removeKeyboard,$connection;
@@ -653,7 +758,7 @@ function kzmRDispatch() {
 // The completion marker is written only after all tables, column and verified
 // historical sales have been checked. Normal requests use the existing settings read.
 function kzmRMigrationMarker() {
-    return count(kzmRRows("SELECT id FROM setting WHERE type='KZM_REWARD_SCHEMA_V1' AND value='1' LIMIT 1"))===1;
+    return count(kzmRRows("SELECT id FROM setting WHERE type='KZM_REWARD_SCHEMA_V2' AND value='1' LIMIT 1"))===1;
 }
 function kzmRDDL($sql) {
     global $connection;
@@ -662,9 +767,9 @@ function kzmRDDL($sql) {
 }
 function kzmRAutoMigrate() {
     global $connection,$kzmRewardSchemaReady,$from_id,$chat_id;
-    if(!empty($kzmRewardSchemaReady)) return;
-    // Compatibility if bot.php is replaced before the new config.php.
-    if(!isset($kzmRewardSchemaReady)) {
+    if(!empty($kzmRewardSchemaReady) && defined('KZM_REWARD_CONFIG_V2')) return;
+    // An older config.php reads V1, so never mistake that flag for V2.
+    if(!defined('KZM_REWARD_CONFIG_V2')) {
         try { if(kzmRMigrationMarker()) return; }
         catch(Throwable $e) { error_log('KZM marker: '.$e->getMessage()); }
     }
@@ -682,6 +787,7 @@ function kzmRAutoMigrate() {
         if((int)($lr[0]['acquired']??0)!==1)throw new DomainException('راه‌اندازی در حال انجام است؛ چند لحظه بعد /start بزنید.');
         $locked=true;
         if(kzmRMigrationMarker()){ $kzmRewardSchemaReady=true;return; }
+        $wasV1=count(kzmRRows("SELECT id FROM setting WHERE type='KZM_REWARD_SCHEMA_V1' AND value='1' LIMIT 1"))===1;
         $engines=[];
         foreach(kzmRRows("SELECT TABLE_NAME,ENGINE FROM information_schema.TABLES
             WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN
@@ -701,9 +807,11 @@ CREATE TABLE IF NOT EXISTS kzm_reward_settings (
   customer_enabled TINYINT UNSIGNED NOT NULL DEFAULT 1,
   agent_enabled TINYINT UNSIGNED NOT NULL DEFAULT 1,
   window_days SMALLINT UNSIGNED NOT NULL DEFAULT 30,
+  customer_window_days SMALLINT UNSIGNED NOT NULL DEFAULT 30,
   customer_step TINYINT UNSIGNED NOT NULL DEFAULT 5,
+  customer_unit BIGINT UNSIGNED NOT NULL DEFAULT 100000,
   extra_step TINYINT UNSIGNED NOT NULL DEFAULT 2,
-  customer_cap TINYINT UNSIGNED NOT NULL DEFAULT 50,
+  customer_cap TINYINT UNSIGNED NOT NULL DEFAULT 40,
   agent_base TINYINT UNSIGNED NOT NULL DEFAULT 25,
   agent_step TINYINT UNSIGNED NOT NULL DEFAULT 5,
   agent_cap TINYINT UNSIGNED NOT NULL DEFAULT 50,
@@ -756,11 +864,21 @@ SQL
         $cols=kzmRRows("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
             AND TABLE_NAME='pays' AND COLUMN_NAME='kzm_reward_gross'");
         if(!$cols)kzmRDDL('ALTER TABLE pays ADD COLUMN kzm_reward_gross BIGINT UNSIGNED NULL DEFAULT NULL');
-        // Retry-safe seed. Never overwrite operator-selected settings or historical entries.
-        // The data backfill and final marker are atomic (DDL itself is intentionally additive).
+        $cols=kzmRRows("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+            AND TABLE_NAME='kzm_reward_settings' AND COLUMN_NAME='customer_unit'");
+        if(!$cols)kzmRDDL('ALTER TABLE kzm_reward_settings ADD COLUMN customer_unit BIGINT UNSIGNED NOT NULL DEFAULT 100000');
+        $cols=kzmRRows("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+            AND TABLE_NAME='kzm_reward_settings' AND COLUMN_NAME='customer_window_days'");
+        if(!$cols)kzmRDDL('ALTER TABLE kzm_reward_settings ADD COLUMN customer_window_days SMALLINT UNSIGNED NOT NULL DEFAULT 30');
+        // One-time V2 default update is atomic with the marker. No historical entries or
+        // fixed partner percentages/tier settings or partner window are overwritten.
+        // DDL itself is intentionally additive and retry-safe.
         if(!$connection->begin_transaction())throw new RuntimeException('Cannot start migration transaction');$tx=true;
         $s=kzmSql('INSERT INTO kzm_reward_settings(id) VALUES(1) ON DUPLICATE KEY UPDATE id=id');$s->close();
+        $s=kzmSql('UPDATE kzm_reward_settings SET customer_unit=100000,customer_step=5,customer_cap=40,customer_window_days=30 WHERE id=1');$s->close();
+        kzmRSettings(true);
         kzmRRequireSchema();
+        if(!$wasV1) {
         $s=kzmSql(<<<'SQL'
 INSERT INTO kzm_reward_sales(pay_id,user_id,kind,is_agent,gross,amount,completed_at)
 SELECT p.id,CAST(p.user_id AS CHAR),
@@ -779,7 +897,10 @@ ON DUPLICATE KEY UPDATE kind=kzm_reward_sales.kind
 SQL
         );$s->close();
         $s=kzmSql("INSERT INTO setting(type,value) VALUES('KZM_REWARD_SCHEMA_V1','1')");$s->close();
+        }
+        $s=kzmSql("INSERT INTO setting(type,value) VALUES('KZM_REWARD_SCHEMA_V2','1')");$s->close();
         if(!$connection->commit())throw new RuntimeException('Cannot commit migration transaction');$tx=false;
+        kzmRSettings(true);
         $kzmRewardSchemaReady=true;$initialized=true;
     } catch(Throwable $e) {
         if($tx){try{$connection->rollback();}catch(Throwable $ignored){}}
@@ -790,12 +911,11 @@ SQL
         if($locked){try{kzmRRows('SELECT RELEASE_LOCK(?) AS released','s',$lock);}catch(Throwable $ignored){}}
     }
     if($failure!==null)kzmStop($failure);
-    if($initialized){try{sendMessage('✅ باشگاه مشتریان آماده شد؛ جدول‌های پاداش با موفقیت ایجاد/بررسی شدند.',null,null);}catch(Throwable $ignored){}}
+    if($initialized){try{sendMessage('✅ باشگاه مشتریان مبلغ‌محور فعال شد: هر ۱۰۰ هزار تومان خرید = ۵٪ تخفیف، تا سقف ۴۰٪ در ۳۰ روز. سوابق قبلی محفوظ است.',null,null);}catch(Throwable $ignored){}}
 }
 
 // === KZM REWARDS MODULE END ===
-check();
-kzmRAutoMigrate();
+if (!defined('KZM_AUTO_CRON')) { check(); kzmRAutoMigrate(); }
 if (preg_match('/^kzmWarn(?:Renew|Volume|Day|Details)[1-9][0-9]{0,18}$/D',(string)$data)) $text='';
 
 function receiptSupportId() {
@@ -816,6 +936,230 @@ function kzmSql($sql, $types = '', ...$args) {
     if (!$s->execute()) { $s->close(); throw new RuntimeException('database execute failed'); }
     return $s;
 }
+// === KZM REFERRAL MODULE ===
+// Existing invitation links (?start=<userid>), existing users.refered_by and
+// existing INVITE_BANNER_AMOUNT setting remain authoritative.
+
+function kzmReferralAmount($value): ?int {
+    if (!is_scalar($value)) return null;
+    $value=trim((string)$value);
+    // Permit old values saved as an integer decimal, e.g. 3000.00.
+    if (!preg_match('/^[0-9]+(?:\.0+)?$/D',$value)) return null;
+    if ((float)$value>2147483647) return null;
+    return (int)$value;
+}
+
+// Serialize first registration, including the generic setUser fallback.
+// A customer's original referrer is never replaced by a later link.
+function kzmReferralRegisterStart(?string $inviter=null): void {
+    global $connection,$dbName,$from_id,$first_name,$username,$uinfo,$userInfo,$mainValues;
+    $uid=(string)$from_id;
+    if (!preg_match('/^[1-9][0-9]{0,18}$/D',$uid)) throw new RuntimeException('Invalid new user ID');
+    $lock='kzm_join_'.substr(hash('sha256',(string)$dbName.'|'.$uid),0,48);
+    $locked=false; $joinedInviter=null;
+    try {
+        $locked=(int)(kzmRRows('SELECT GET_LOCK(?,3) AS ok','s',$lock)[0]['ok']??0)===1;
+        if (!$locked) throw new RuntimeException('Registration is busy');
+        $rows=kzmRRows('SELECT userid FROM users WHERE userid=?','s',$uid);
+        if (!$rows) {
+            $valid=null;
+            if ($inviter!==null && $inviter!==$uid && preg_match('/^[1-9][0-9]{0,18}$/D',$inviter)) {
+                $ref=kzmRRows('SELECT userid FROM users WHERE userid=?','s',$inviter);
+                if (count($ref)===1) $valid=$inviter;
+            }
+            $s=kzmSql("INSERT INTO users(userid,name,username,refcode,wallet,date,refered_by)
+                VALUES(?,?,?,0,0,?,?)",'sssis',$uid,(string)($first_name??' '),(string)($username??' '),time(),$valid);
+            $changed=$s->affected_rows;$s->close();
+            if ($changed!==1) throw new RuntimeException('Registration insert failed');
+            $joinedInviter=$valid;
+        }
+        // Refresh request-level user details for channel join and phone verification.
+        $s=kzmSql('SELECT * FROM users WHERE userid=?','s',$uid);
+        $uinfo=$s->get_result();$userInfo=$uinfo->fetch_assoc();$s->close();
+    } finally {
+        if ($locked) {
+            try { kzmRRows('SELECT RELEASE_LOCK(?) AS released','s',$lock); } catch(Throwable $ignored){}
+        }
+    }
+    if ($joinedInviter!==null) {
+        try {
+            sendMessage($mainValues['invited_user_joined_message']??'🎉 یک زیرمجموعه جدید از طریق لینک دعوت شما وارد ربات شد.',null,null,$joinedInviter);
+        } catch(Throwable $e) { error_log('KZM referral join notice failed: '.$e->getMessage()); }
+    }
+}
+
+function kzmReferralEnsureSchema(): void {
+    global $connection;
+    static $ready=false;
+    if ($ready) return;
+    $meta=kzmRRows("SELECT ENGINE AS e FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='kzm_referral_rewards'");
+    if (!$meta) {
+        // Additive and retry-safe. Executed BEFORE starting a payment transaction.
+        $connection->query("CREATE TABLE IF NOT EXISTS kzm_referral_rewards (
+            pay_id INT NOT NULL PRIMARY KEY,
+            buyer_id VARCHAR(40) NOT NULL,
+            inviter_id VARCHAR(40) NOT NULL,
+            payment_type VARCHAR(100) NOT NULL,
+            purchase_amount BIGINT NOT NULL,
+            reward_amount BIGINT NOT NULL,
+            stage VARCHAR(24) NOT NULL DEFAULT 'pending',
+            wallet_after BIGINT NULL,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            credited_at DATETIME NULL,
+            inviter_notified TINYINT NOT NULL DEFAULT 0,
+            owner_notified TINYINT NOT NULL DEFAULT 0,
+            next_attempt BIGINT NOT NULL DEFAULT 0,
+            attempts INT NOT NULL DEFAULT 0,
+            KEY kzm_referral_inviter (inviter_id,credited_at),
+            KEY kzm_referral_notice (stage,next_attempt)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        $meta=kzmRRows("SELECT ENGINE AS e FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='kzm_referral_rewards'");
+    }
+    if (strtoupper((string)($meta[0]['e']??''))!=='INNODB')
+        throw new RuntimeException('Referral reward ledger is not transactional');
+    $ready=true;
+}
+
+// Called inside the existing payment-claim transaction. Snapshot the configured
+// reward and the actual purchaser's referrer. Never credit on receipt submission.
+function kzmReferralReserve(array $p,array $buyer): void {
+    if (!kzmRKind((string)$p['type']) || (int)$p['price']<=0) return;
+    $uid=(string)$p['user_id'];
+    $inviter=(string)($buyer['refered_by']??'');
+    if ($inviter===$uid || !preg_match('/^[1-9][0-9]{0,18}$/D',$inviter)) return;
+    $id=(int)$p['id'];
+    if (kzmRRows('SELECT pay_id FROM kzm_referral_rewards WHERE pay_id=?','i',$id)) return;
+    $ref=kzmRRows('SELECT userid FROM users WHERE userid=?','s',$inviter);
+    if (count($ref)!==1) {
+        error_log('KZM referral #'.$id.': referring user missing or ambiguous');
+        return;
+    }
+    $setting=kzmRRows("SELECT value FROM setting WHERE type='INVITE_BANNER_AMOUNT' ORDER BY id DESC LIMIT 1");
+    $reward=kzmReferralAmount($setting[0]['value']??'0');
+    if ($reward===null) {
+        error_log('KZM referral #'.$id.': invalid configured reward amount');
+        return;
+    }
+    if ($reward===0) return;
+    $s=kzmSql("INSERT INTO kzm_referral_rewards(pay_id,buyer_id,inviter_id,payment_type,purchase_amount,reward_amount)
+        VALUES(?,?,?,?,?,?)",'isssii',$id,$uid,$inviter,(string)$p['type'],(int)$p['price'],$reward);
+    $s->close();
+}
+
+// Called in the SAME transaction as successful payment finalization.
+// A pay_id can reserve/credit at most one reward, including on reconciliation.
+function kzmReferralSettle(int $id): bool {
+    $rows=kzmRRows('SELECT * FROM kzm_referral_rewards WHERE pay_id=? FOR UPDATE','i',$id);
+    if (!$rows || $rows[0]['stage']!=='pending') return false;
+    $r=$rows[0];
+    $p=kzmRRows('SELECT user_id,type,price,state FROM pays WHERE id=?','i',$id)[0]??null;
+    if (!$p || !in_array($p['state'],['approved','paid_with_wallet','paid'],true) ||
+        !kzmRKind((string)$p['type']) || (int)$p['price']<=0 ||
+        (string)$p['user_id']!==(string)$r['buyer_id'] ||
+        (string)$p['type']!==(string)$r['payment_type'] ||
+        (int)$p['price']!==(int)$r['purchase_amount'])
+        throw new RuntimeException('Referral payment snapshot mismatch');
+    $inviter=(string)$r['inviter_id'];$reward=(int)$r['reward_amount'];
+    if ($inviter===(string)$r['buyer_id'] || $reward<=0) throw new RuntimeException('Invalid referral ledger entry');
+    $ref=kzmRRows('SELECT wallet FROM users WHERE userid=? FOR UPDATE','s',$inviter);
+    if (count($ref)!==1) {
+        // Preserve the actual sale if the referrer was deleted or became ambiguous.
+        $s=kzmSql("UPDATE kzm_referral_rewards SET stage='skipped' WHERE pay_id=? AND stage='pending'",'i',$id);$s->close();
+        error_log('KZM referral #'.$id.': cannot credit missing/ambiguous recipient');
+        return false;
+    }
+    $after=(int)$ref[0]['wallet']+$reward;
+    if ($after>2147483647) throw new RuntimeException('Referral wallet balance exceeds supported integer range');
+    $s=kzmSql('UPDATE users SET wallet=wallet+? WHERE userid=?','is',$reward,$inviter);
+    $changed=$s->affected_rows;$s->close();
+    if ($changed!==1) throw new RuntimeException('Referral wallet credit failed');
+    $s=kzmSql("UPDATE kzm_referral_rewards SET stage='credited',wallet_after=?,credited_at=NOW(),next_attempt=0
+        WHERE pay_id=? AND stage='pending'",'ii',$after,$id);
+    $changed=$s->affected_rows;$s->close();
+    if ($changed!==1) throw new RuntimeException('Referral ledger finalization failed');
+    return true;
+}
+
+function kzmReferralKindLabel(string $type): string {
+    $kind=kzmRKind($type);
+    return ['buy'=>'خرید سرویس جدید','renew'=>'تمدید سرویس','volume'=>'افزایش حجم','day'=>'افزایش مدت'][$kind]??'خرید';
+}
+function kzmReferralNoticeUser(string $uid): string {
+    $r=kzmRRows('SELECT name,username FROM users WHERE userid=?','s',$uid);
+    $u=count($r)===1?$r[0]:[];
+    $name=trim((string)($u['name']??''));$username=trim((string)($u['username']??''));
+    $handle=preg_match('/^@?[A-Za-z0-9_]{5,32}$/D',$username)?' | @'.ltrim($username,'@'):'';
+    return '<a href="tg://user?id='.kzmREscape($uid).'">'.kzmREscape($name!==''?$name:$uid).'</a>'.kzmREscape($handle).' | <code>'.kzmREscape($uid).'</code>';
+}
+
+// Telegram notifications are deliberately outside the money transaction.
+// Persist the two delivery flags independently; retry failures on the existing cron.
+function kzmReferralNotify(int $id,float $deadline): void {
+    global $dbName,$admin;
+    $lock='kzm_refnotice_'.substr(hash('sha256',(string)$dbName.'|'.$id),0,48);
+    $locked=false;
+    try {
+        if (microtime(true)>=$deadline) return;
+        $locked=(int)(kzmRRows('SELECT GET_LOCK(?,0) AS ok','s',$lock)[0]['ok']??0)===1;
+        if (!$locked) return;
+        $r=kzmRRows("SELECT * FROM kzm_referral_rewards WHERE pay_id=? AND stage='credited'",'i',$id)[0]??null;
+        if (!$r || ((int)$r['inviter_notified']===1 && (int)$r['owner_notified']===1)) return;
+        $reward=number_format((int)$r['reward_amount']).' تومان';
+        $after=number_format((int)$r['wallet_after']).' تومان';
+        $kind=kzmReferralKindLabel((string)$r['payment_type']);
+        if (!(int)$r['inviter_notified'] && microtime(true)<$deadline) {
+            $msg="🎉 <b>تبریک! یکی از زیرمجموعه‌های شما خرید کرد.</b>\n\n"
+                ."💰 مبلغ <b>".$reward."</b> بابت پورسانت به کیف پول شما واریز شد.\n"
+                ."👛 موجودی پس از واریز: <b>".$after."</b>\n"
+                ."🛍 نوع خرید: ".$kind;
+            $result=sendMessage($msg,null,'HTML',(string)$r['inviter_id']);
+            if (!empty($result->ok)) {
+                $s=kzmSql('UPDATE kzm_referral_rewards SET inviter_notified=1 WHERE pay_id=?','i',$id);$s->close();
+            }
+        }
+        if (!(int)$r['owner_notified'] && microtime(true)<$deadline) {
+            $buyer=kzmReferralNoticeUser((string)$r['buyer_id']);
+            $inviter=kzmReferralNoticeUser((string)$r['inviter_id']);
+            $pay=kzmRRows('SELECT hash_id FROM pays WHERE id=?','i',$id)[0]??[];
+            $hash=kzmREscape($pay['hash_id']??$id);
+            $msg="🤝 <b>گزارش واریز پورسانت رفرال | KZM</b>\n\n"
+                ."🟢 وضعیت: واریز موفق\n"
+                ."💰 مبلغ پورسانت: <b>".$reward."</b>\n"
+                ."👤 دریافت‌کننده: ".$inviter."\n"
+                ."🛒 خریدار (زیرمجموعه): ".$buyer."\n"
+                ."📦 نوع خرید: ".$kind."\n"
+                ."💳 مبلغ خرید: ".number_format((int)$r['purchase_amount'])." تومان\n"
+                ."👛 موجودی معرف پس از واریز: ".$after."\n"
+                ."🔖 شناسه پرداخت: <code>".$hash."</code>";
+            $result=sendMessage($msg,null,'HTML',(string)$admin);
+            if (!empty($result->ok)) {
+                $s=kzmSql('UPDATE kzm_referral_rewards SET owner_notified=1 WHERE pay_id=?','i',$id);$s->close();
+            }
+        }
+        $attempts=(int)$r['attempts']+1;
+        $s=kzmSql('UPDATE kzm_referral_rewards SET attempts=?,next_attempt=CASE WHEN inviter_notified=1 AND owner_notified=1 THEN 9223372036854775807 ELSE ? END WHERE pay_id=?','iii',$attempts,time()+min(3600,60*$attempts),$id);$s->close();
+    } catch(Throwable $e) {
+        error_log('KZM referral notification #'.$id.': '.$e->getMessage());
+    } finally {
+        if ($locked) {
+            try { kzmRRows('SELECT RELEASE_LOCK(?) AS released','s',$lock); } catch(Throwable $ignored){}
+        }
+    }
+}
+function kzmReferralDrain(float $deadline): void {
+    try {
+        $meta=kzmRRows("SELECT 1 AS present FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='kzm_referral_rewards'");
+        if (!$meta) return;
+        $rows=kzmRRows("SELECT pay_id FROM kzm_referral_rewards WHERE stage='credited' AND (inviter_notified=0 OR owner_notified=0)
+            AND next_attempt<=? ORDER BY next_attempt,pay_id LIMIT 10",'i',time());
+        foreach ($rows as $r) {
+            if (microtime(true)>=$deadline) break;
+            kzmReferralNotify((int)$r['pay_id'],$deadline);
+        }
+    } catch(Throwable $e) { error_log('KZM referral queue: '.$e->getMessage()); }
+}
+// === END KZM REFERRAL MODULE ===
+
 function kzmPaymentRow($hash, $lock = false) {
     $s = kzmSql('SELECT * FROM pays WHERE hash_id=?'.($lock?' FOR UPDATE':''), 's', (string)$hash);
     $r = $s->get_result();
@@ -823,6 +1167,7 @@ function kzmPaymentRow($hash, $lock = false) {
     return $p;
 }
 function kzmStop($message) {
+    if (!empty($GLOBALS['kzmAutoContext'])) throw new RuntimeException((string)$message);
     global $callbackId;
     if (!empty($callbackId)) alert($message,true); else sendMessage($message,null,null);
     exit;
@@ -893,6 +1238,7 @@ function kzmPaymentClaim($hash, $method, $typePattern) {
     try {
         kzmRequirePaymentSchema();
         kzmRRequireSchema();
+        kzmReferralEnsureSchema();
         $connection->begin_transaction(); $tx = true;
         $p = kzmPaymentRow($hash, true);
         $expected = $method === 'card' ? 'have_sent' : 'pending';
@@ -918,9 +1264,14 @@ function kzmPaymentClaim($hash, $method, $typePattern) {
             $connection->rollback(); kzmStop('مبلغ سفارش معتبر نیست.');
         }
         $uid = (string)$p['user_id'];
-        $s = kzmSql('SELECT wallet FROM users WHERE userid=? FOR UPDATE','s',$uid);
+        $s = kzmSql('SELECT wallet,is_agent,refered_by FROM users WHERE userid=? FOR UPDATE','s',$uid);
         $r = $s->get_result(); $u = $r->num_rows === 1 ? $r->fetch_assoc() : null; $s->close();
         if (!$u) { $connection->rollback(); kzmStop('حساب کاربر معتبر نیست.'); }
+        $automatic = !empty($GLOBALS['kzmAutoContext']);
+        if ($automatic && ($method !== 'card' || !kzmAutoEligible($p, $u))) {
+            $connection->rollback(); $tx=false;
+            throw new RuntimeException('Auto receipt is no longer eligible');
+        }
         if ($method === 'wallet') {
             if ((int)$u['wallet'] < $amount) { $connection->rollback(); kzmStop('موجودی کیف پول کافی نیست.'); }
             if ($amount > 0) {
@@ -929,14 +1280,16 @@ function kzmPaymentClaim($hash, $method, $typePattern) {
                 if ($changed !== 1) throw new RuntimeException('wallet reservation failed');
             }
         }
-        $id=(int)$p['id']; $actor=(string)$from_id; $before=(int)$u['wallet'];
+        $id=(int)$p['id']; $actor=$automatic?'0':(string)$from_id; $before=(int)$u['wallet'];
+        kzmReferralReserve($p,$u);
+        if ($automatic) kzmAutoCreateEvent($p);
         $s=kzmSql("INSERT INTO kzm_payment_log (pay_id,hash_id,user_id,actor_id,method,amount,wallet_before,stage,previous_state) VALUES (?,?,?,?,?,?,?,'reserved',?) ON DUPLICATE KEY UPDATE actor_id=VALUES(actor_id),method=VALUES(method),amount=VALUES(amount),wallet_before=VALUES(wallet_before),stage='reserved',previous_state=VALUES(previous_state),detail=NULL,updated_at=CURRENT_TIMESTAMP",'issssiis',$id,(string)$hash,$uid,$actor,$method,$amount,$before,$expected);
         $s->close();
         $s=kzmSql("UPDATE pays SET state='processing' WHERE id=? AND state=?",'is',$id,$expected);
         $changed=$s->affected_rows; $s->close();
         if ($changed !== 1) throw new RuntimeException('payment claim failed');
         $connection->commit(); $tx=false;
-        $GLOBALS['kzmActivePayment']=['id'=>$id,'hash'=>(string)$hash,'uid'=>$uid,'actor'=>$actor,'method'=>$method,'amount'=>$amount,'before'=>$before,'previous'=>$expected,'remote'=>false];
+        $GLOBALS['kzmActivePayment']=['id'=>$id,'hash'=>(string)$hash,'uid'=>$uid,'actor'=>$actor,'method'=>$method,'amount'=>$amount,'before'=>$before,'previous'=>$expected,'remote'=>false,'automatic'=>$automatic];
         register_shutdown_function('kzmPaymentShutdown');
         // Enable strict SQL errors for all subsequent legacy local writes in this payment.
         mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
@@ -986,10 +1339,13 @@ function kzmPaymentFinish() {
         if ($changed!==1) throw new RuntimeException('payment finalization failed');
         $s=kzmSql("UPDATE kzm_payment_log SET stage='completed' WHERE pay_id=?",'i',$p['id']); $s->close();
         kzmRRecord($p['id']);
+        $referralCredited=kzmReferralSettle((int)$p['id']);
+        if (!empty($p['automatic'])) kzmAutoOutcome($p['id'],'approved');
         $connection->commit();
         unset($GLOBALS['kzmActivePayment']);kzmReleasePanelLocks();
-        return $p;
     } catch(Throwable $e) { $connection->rollback(); throw $e; }
+    if ($referralCredited) kzmReferralNotify((int)$p['id'],microtime(true)+12);
+    return $p;
 }
 function kzmCreditPayment() {
     global $connection;
@@ -1003,6 +1359,7 @@ function kzmCreditPayment() {
         $changed=$s->affected_rows; $s->close();
         if($changed!==1) throw new RuntimeException('credit finalize failed');
         $s=kzmSql("UPDATE kzm_payment_log SET stage='completed' WHERE pay_id=?",'i',$p['id']); $s->close();
+        if (!empty($p['automatic'])) kzmAutoOutcome($p['id'],'approved');
         $connection->commit(); unset($GLOBALS['kzmActivePayment']);
         $GLOBALS['kzmCompletedPayment']=$p;
     } catch(Throwable $e) { $connection->rollback(); throw $e; }
@@ -1015,7 +1372,7 @@ function kzmPaymentShutdown() {
         $connection->rollback(); // discard any incomplete local transaction
         $connection->begin_transaction();
         // Remote attempts (including a timeout) require reconciliation, not automatic refunds.
-        $review=$p['remote'] || $p['method']==='gateway';
+        $review=!empty($p['automatic']) || $p['remote'] || $p['method']==='gateway';
         $state=$review?'review_required':$p['previous'];
         $stage=$review?'review_required':'released';
         $s=kzmSql("UPDATE pays SET state=? WHERE id=? AND state='processing'",'si',$state,$p['id']);
@@ -1027,10 +1384,11 @@ function kzmPaymentShutdown() {
             if($changed!==1) throw new RuntimeException('refund failed');
         }
         $s=kzmSql('UPDATE kzm_payment_log SET stage=? WHERE pay_id=?','si',$stage,$p['id']); $s->close();
+        if (!empty($p['automatic'])) kzmAutoOutcome($p['id'],'review_required');
         $connection->commit(); unset($GLOBALS['kzmActivePayment']);kzmReleasePanelLocks();
         $label=$review?'نیازمند بررسی؛ پرداخت مجدد ممنوع':($p['method']==='wallet'?'قبل از عملیات پنل متوقف شد؛ رزرو کیف پول آزاد شد':'قبل از عملیات پنل متوقف شد؛ رسید در انتظار بررسی باقی ماند');
         if($review) sendMessage('سفارش شما نیازمند بررسی مدیریت است. دوباره پرداخت نکنید.',null,null,$p['uid']);
-        sendMessage("⚠️ گزارش خطای پرداخت\nشناسه: ".$p['hash']."\nکاربر: ".$p['uid']."\nمبلغ: ".number_format($p['amount'])." تومان\nروش: ".$p['method']."\nوضعیت: ".$label,null,null,$admin);
+        if (empty($p['automatic'])) sendMessage("⚠️ گزارش خطای پرداخت\nشناسه: ".$p['hash']."\nکاربر: ".$p['uid']."\nمبلغ: ".number_format($p['amount'])." تومان\nروش: ".$p['method']."\nوضعیت: ".$label,null,null,$admin);
     } catch(Throwable $e) {
         try {$connection->rollback();} catch(Throwable $ignored){}
         error_log('KZM payment reconciliation required: '.$p['id'].' '.$e->getMessage());
@@ -1074,7 +1432,8 @@ function kzmReceiptSend($hash,$file,$message,$keys,$destination) {
         }
         $changed=$s->affected_rows;$s->close();
         if($changed!==1)throw new RuntimeException('receipt update failed');
-        $s=kzmSql("UPDATE kzm_payment_log SET stage=? WHERE pay_id=?",'si',$next,$id);$s->close();
+        $receiptMeta=$next==='have_sent'?json_encode(['receipt_file_id'=>(string)$file],JSON_UNESCAPED_UNICODE):null;
+        $s=kzmSql("UPDATE kzm_payment_log SET stage=?,detail=? WHERE pay_id=?",'ssi',$next,$receiptMeta,$id);$s->close();
         $connection->commit();$tx=false;
         if($next!=='have_sent'){
             sendMessage("⚠️ ارسال رسید نامطمئن\nشناسه: ".$hash."\nکاربر: ".$from_id,null,null,$admin);
@@ -1099,22 +1458,47 @@ function kzmRSendNextDiscount($uid,$payId,$cfg,$r,$amount) {
     $payId=(int)$payId;
     if(($r['agent'] && empty($cfg['agent_club'])) || $payId<=0 || (int)$amount<=0 || isset($attempted[$payId]))return;
     $attempted[$payId]=true;
-    $rate=kzmRBound($r['rate']);
-    $msg="<b>🎁 از خرید شما متشکریم!</b>\n\n";
-    if($rate>0) $msg.="دوست عزیز، خرید بعدی شما با <b>".$rate."٪ تخفیف</b> همراهه! 🎉";
-    else $msg.="دوست عزیز، تخفیف فعلی خرید بعدی شما <b>۰٪</b> است.";
-    $msg.="\n\n🏆 سطح فعلی: ".kzmRLevel($r,$cfg);
-    if($r['agent'] && $cfg['agent_enabled'] && $r['next']!==null && $rate<$r['cap'])
-        $msg.="\n🎯 تا سطح بعدی: ".kzmRMoney($r['next']);
-    elseif(!$r['agent'] && $cfg['customer_enabled'] && $cfg['customer_step']>0 && $rate<$r['cap'])
-        $msg.="\n🎯 با خرید واجد شرایط بعدی، تا ".min($cfg['customer_step'],$r['cap']-$rate)." واحد درصد به تخفیف شما اضافه می‌شود.";
-    if((int)$amount<$cfg['min_amount'])
-        $msg.="\nℹ️ مبلغ این سفارش کمتر از حداقل خرید مشمول پاداش بود.";
-    elseif(!($r['agent']?$cfg['agent_enabled']:$cfg['customer_enabled']))
-        $msg.="\nℹ️ پاداش عملکرد در حال حاضر غیرفعال است.";
-    $msg.="\n\n📅 این درصد با توجه به خریدهای ".$cfg['window_days']." روز اخیر شما محاسبه شده است. با تغییر سطح یا سقف اختصاصی پلن، درصد واقعی ممکن است تغییر کند.";
+    $rate=$r['rate'];
+    $buttonLabel='🎁 مشاهده باشگاه و رتبه‌بندی';
+    if (!$r['agent']) {
+        $digits=['0'=>'۰','1'=>'۱','2'=>'۲','3'=>'۳','4'=>'۴','5'=>'۵','6'=>'۶','7'=>'۷','8'=>'۸','9'=>'۹'];
+        $displayRate=strtr((string)$rate,$digits);
+        $displayDays=strtr((string)kzmRWindow($cfg,false),$digits);
+        $buttonLabel='🎁 مشاهده باشگاه مشتریان';
+        $msg="<b>🎁 از خرید شما متشکریم!</b>\n\n";
+        $msg.="دوست عزیز، خرید بعدی شما با <b>".$displayRate."٪ تخفیف ویژه</b> همراهه! 🎉";
+        $msg.="\n\n🏆 سطح فعلی: <b>".kzmRLevel($r,$cfg)."</b>";
+        if (!$cfg['customer_enabled'] || $cfg['customer_step']<=0 || $r['cap']<=0) {
+            $msg.="\n\nℹ️ پاداش خرید در حال حاضر غیرفعال است.";
+            $msg.="\n\n📅 تخفیف شما بر اساس مجموع خریدهای ".$displayDays." روز اخیر محاسبه می‌شه.";
+        } elseif ($r['rate_units'] >= $r['cap']*kzmRScale()) {
+            $msg.="\n\n🚀 با خریدهای بعدی، تخفیف ویژه خودت رو حفظ کن و از خریدهای بعدیت بیشتر لذت ببر!";
+            $msg.="\n\n📅 تخفیف شما بر اساس مجموع خریدهای ".$displayDays." روز اخیر محاسبه می‌شه.";
+        } else {
+            $msg.="\n\n🚀 با هر خرید، تخفیف بیشتری بگیر، سطح خودت رو ارتقا بده و از خریدهای بعدیت بیشتر لذت ببر!";
+            $msg.="\n\n📅 تخفیف شما بر اساس مجموع خریدهای ".$displayDays." روز اخیر محاسبه می‌شه و قابل افزایشه.";
+        }
+    } else {
+        $msg="<b>🎁 خرید موفق | KZM REWARDS</b>\n━━━━━━━━━━━━━━\n";
+        $msg.="🧾 مبلغ این خرید: <b>".kzmRMoney($amount)."</b>\n";
+        if($rate>0) $msg.="💚 تخفیف عمومی خرید بعدی: <b>".$rate."٪</b> 🎉";
+        else $msg.="💚 تخفیف فعلی خرید بعدی: <b>۰٪</b>";
+        $msg.="\n🏆 سطح فعلی: ".kzmRLevel($r,$cfg);
+        if($r['agent'] && $cfg['agent_enabled'] && $r['next']!==null && $rate<$r['cap'])
+            $msg.="\n🎯 تا سطح بعدی: ".kzmRMoney($r['next']);
+        elseif(!$r['agent'] && $cfg['customer_enabled'] && $cfg['customer_step']>0) {
+            $msg.="\n\n💳 مجموع خرید مؤثر: ".kzmRMoney($r['spend']);
+            $progress=kzmRCustomerProgress($r,$r['spend'],$cfg);
+            if($progress) $msg.="\n".implode("\n",$progress);
+        }
+        if((int)$amount<kzmRMinAmount($cfg,$r['agent']))
+            $msg.="\nℹ️ مبلغ این سفارش کمتر از حداقل خرید مشمول پاداش بود.";
+        elseif(!($r['agent']?$cfg['agent_enabled']:$cfg['customer_enabled']))
+            $msg.="\nℹ️ پاداش عملکرد در حال حاضر غیرفعال است.";
+        $msg.="\n\n📅 این درصد با توجه به خریدهای ".kzmRWindow($cfg,$r['agent'])." روز اخیر شما محاسبه شده است. با تغییر سطح یا سقف اختصاصی پلن، درصد واقعی ممکن است تغییر کند.";
+    }
     try {
-        $res=sendMessage($msg,kzmRKeys([[['🎁 مشاهده باشگاه و رتبه‌بندی','kzmRClub']]]),'HTML',(string)$uid);
+        $res=sendMessage($msg,kzmRKeys([[[$buttonLabel,'kzmRClub']]]),'HTML',(string)$uid);
         if(!($res->ok??false))error_log('KZM next discount notification failed for payment '.$payId);
     } catch(Throwable $e) { error_log('KZM next discount notification: '.$e->getMessage()); }
 }
@@ -1127,7 +1511,7 @@ function kzmRNotifyResolvedSale($payId,$uid) {
         $users=kzmRRows('SELECT is_agent,discount_percent FROM users WHERE userid=?','s',(string)$uid);
         if(count($users)!==1)return;
         $cfg=kzmRSettings();
-        $r=kzmRCalc($users[0],kzmRStats($uid,$cfg),$cfg);
+        $r=kzmRCalc($users[0],kzmRStats($uid,$cfg,(int)$users[0]['is_agent']===1),$cfg);
         kzmRSendNextDiscount($uid,$payId,$cfg,$r,$sale[0]['amount']);
     } catch(Throwable $e) { error_log('KZM resolved sale reward notification: '.$e->getMessage()); }
 }
@@ -1135,7 +1519,8 @@ function ownerSaleReport($uid,$price,$kind,$method,$remark='', $volume=null,$day
     global $connection,$admin,$from_id,$markup;
     $payment=kzmPaymentFinish() ?? ($GLOBALS['kzmCompletedPayment'] ?? null);
     unset($GLOBALS['kzmCompletedPayment']);
-    if ($payment && $payment['method']==='card') {
+    $automatic=!empty($payment['automatic']);
+    if ($payment && $payment['method']==='card' && !$automatic) {
         if (!empty($markup)) array_pop($markup);
         $markup[]=[['text'=>'✅ تکمیل شد','callback_data'=>'dontsendanymore']];
         editKeys(json_encode(['inline_keyboard'=>array_values($markup)],JSON_UNESCAPED_UNICODE));
@@ -1169,8 +1554,13 @@ function ownerSaleReport($uid,$price,$kind,$method,$remark='', $volume=null,$day
     if (preg_match('/^[A-Za-z0-9_]{5,32}$/D',$username)) $username='@'.$username;
     if ($username==='') $username='ثبت نشده';
 
+    $reportName=trim((string)($u['name']??''));
+    if($reportName==='') {
+        $reportName=preg_match('/^@[A-Za-z0-9_]{5,32}$/D',$username)?$username:(string)$uid;
+    }
+    // Escape the display name for Telegram HTML; preserve existing report fields.
     $lines=[
-        '<b>'.($reportTypes[$kind]??'📊').' گزارش '.$e($kind).' | KZM</b>',
+        '<b>'.($reportTypes[$kind]??'📊').' گزارش '.$e($kind).' | '.$e($reportName).'</b>',
         '🟢 <b>وضعیت: موفق</b>',
         '━━━━━━━━━━━━━━',
         '💰 <b>مبلغ عملیات: '.$money($price).'</b>',
@@ -1206,7 +1596,7 @@ function ownerSaleReport($uid,$price,$kind,$method,$remark='', $volume=null,$day
                 $cfg=kzmRSettings();
                 $ru=kzmRRows('SELECT is_agent,discount_percent FROM users WHERE userid=?','s',(string)$uid);
                 if(count($ru)===1) {
-                    $rs=kzmRCalc($ru[0],kzmRStats($uid,$cfg),$cfg);
+                    $rs=kzmRCalc($ru[0],kzmRStats($uid,$cfg,(int)$ru[0]['is_agent']===1),$cfg);
                     $lines[]=($rs['agent'] && empty($cfg['agent_club'])?'🤝 تخفیف عمومی ثابت همکار: ':'🎯 تخفیف عمومی خرید بعدی: ').$rs['rate'].'٪ | '.kzmRLevel($rs,$cfg);
                     kzmRSendNextDiscount($uid,$payment['id'],$cfg,$rs,$sale[0]['amount']);
                 }
@@ -1223,16 +1613,784 @@ function ownerSaleReport($uid,$price,$kind,$method,$remark='', $volume=null,$day
         $lines[]='🔖 شناسه پرداخت: <code>'.$e($payment['hash']).'</code>';
     }
     if ($method==='مدیریت') $lines[]='👮 انجام‌دهنده: <code>'.$e($from_id).'</code>';
-    if ($method==='کارت‌به‌کارت') $lines[]='✅ تأییدکننده: <code>'.$e($from_id).'</code>';
+    if ($method==='کارت‌به‌کارت') $lines[]=$automatic?'🤖 تأییدکننده: سیستم خودکار (بدون بررسی بانکی)':'✅ تأییدکننده: <code>'.$e($from_id).'</code>';
+    if ($automatic) {
+        $lines[]='👤 پروفایل کاربر: <a href="tg://user?id='.$e($uid).'">مشاهده کاربر</a>';
+        $autoRow=kzmRRows('SELECT request_date,agent_count FROM pays WHERE id=?','i',(int)$payment['id'])[0]??[];
+        if (!empty($autoRow['request_date'])) {
+            $lines[]='🕒 زمان ثبت سفارش: '.(new DateTimeImmutable('@'.(int)$autoRow['request_date']))->setTimezone(new DateTimeZone('Asia/Tehran'))->format('Y-m-d H:i:s');
+            $lines[]='⌛ مدت انتظار: '.max(0,(int)floor((time()-(int)$autoRow['request_date'])/60)).' دقیقه';
+        }
+        if ((int)($autoRow['agent_count']??0)>0) $lines[]='🔢 تعداد سرویس: '.(int)$autoRow['agent_count'];
+    }
     $lines[]='🕒 زمان ایران: <code>'.$e($date).'</code>';
     $lines[]='━━━━━━━━━━━━━━';
     $msg=implode("\n",$lines);
+    if ($automatic) {
+        kzmAutoSetReport($payment['id'],"⚠️ <b>رسید به‌صورت خودکار تأیید شد</b>\n".$msg);
+        return (object)['ok'=>true];
+    }
     $report=sendMessage($msg,null,'HTML',$admin);
     if($payment){
         try{$s=kzmSql('UPDATE kzm_payment_log SET report_status=? WHERE pay_id=?','si',($report->ok??false)?'sent':'uncertain',$payment['id']);$s->close();}catch(Throwable $ignored){}
     }
     return $report;
 }
+// Shared receipt approval handlers (manual callbacks and trusted cron).
+function kzmApproveWallet($match) {
+    global $connection,$from_id,$admin,$botState,$userInfo,$time,$buttonValues,$mainValues,$botUrl,$markup,$message_id,$chat_id;
+    $payInfo=kzmPaymentClaim($match[1], 'card', '/^INCREASE_WALLET$/D');
+    $price=$payInfo['price']; $userId=$payInfo['user_id'];
+
+    
+
+    kzmCreditPayment();
+
+    sendMessage("افزایش حساب شما با موفقیت تأیید شد\n✅ مبلغ " . number_format($price). " تومان به حساب شما اضافه شد",null,null,$userId);
+    ownerSaleReport($userId,$price,"شارژ کیف پول","کارت‌به‌کارت");
+    
+    if ($markup) unset($markup[count($markup)-1]);
+    $markup[] = [['text' => '✅', 'callback_data' => "dontsendanymore"]];
+    $keys = json_encode(['inline_keyboard'=>array_values($markup)],488);
+
+}
+
+function kzmApproveCustom($match) {
+    global $connection,$from_id,$admin,$botState,$userInfo,$time,$buttonValues,$mainValues,$botUrl,$markup,$message_id,$chat_id;
+    $payInfo=kzmPaymentClaim($match[1], 'card', '/^BUY_SUB$/D');
+    if (empty($GLOBALS['kzmAutoContext'])) { setUser(); $userInfo['step']='none'; }
+
+    
+    $fid = $payInfo['plan_id'];
+    $volume = $payInfo['volume'];
+    $days = $payInfo['day'];
+    $uid = $payInfo['user_id'];
+
+    $acctxt = '';
+    
+    
+    $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `id`=?");
+    $stmt->bind_param("i", $fid);
+    $stmt->execute();
+    $file_detail = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+    if(!is_array($file_detail)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
+
+    $date = time();
+    $expire_microdate = floor(microtime(true) * 1000) + (864000 * $days * 100);
+    $expire_date = $date + (86400 * $days);
+    $type = $file_detail['type'];
+    $protocol = $file_detail['protocol'];
+    $price = $payInfo['price'];
+    $server_id = $file_detail['server_id'];
+    $netType = $file_detail['type'];
+    $acount = $file_detail['acount'];
+    $inbound_id = $file_detail['inbound_id'];
+    $limitip = $file_detail['limitip'];
+    $rahgozar = $file_detail['rahgozar'];
+
+    if($acount == 0 and $inbound_id != 0){
+        alert($mainValues['out_of_connection_capacity']);
+        if (!empty($GLOBALS['kzmAutoContext'])) throw new RuntimeException('عملیات سفارش کامل نشد.'); else exit;
+    }
+    if($inbound_id == 0) {
+        $stmt = $connection->prepare("SELECT * FROM `server_info` WHERE `id`=?");
+        $stmt->bind_param("i", $server_id);
+        $stmt->execute();
+        $server_info = $stmt->get_result()->fetch_assoc();
+        $stmt->close();
+    if(!is_array($server_info)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
+
+        if($server_info['ucount'] <= 0) {
+            alert($mainValues['out_of_server_capacity']);
+            if (!empty($GLOBALS['kzmAutoContext'])) throw new RuntimeException('عملیات سفارش کامل نشد.'); else exit;
+        }
+    }
+
+    $uniqid = generateRandomString(42,$protocol); 
+
+    $savedinfo = file_get_contents('settings/temp.txt');
+    $savedinfo = explode('-',$savedinfo);
+    $port = $savedinfo[0] + 1;
+    $last_num = $savedinfo[1] + 1;
+
+    $stmt = $connection->prepare("SELECT * FROM `server_info` WHERE `id`=?");
+    $stmt->bind_param("i", $server_id);
+    $stmt->execute();
+    $serverInfo = $stmt->get_result()->fetch_assoc();
+    $srv_remark = $serverInfo['remark'];
+    $stmt->close();
+
+    $stmt = $connection->prepare("SELECT * FROM `server_config` WHERE `id`=?");
+    $stmt->bind_param("i", $server_id);
+    $stmt->execute();
+    $serverConfig = $stmt->get_result()->fetch_assoc();
+    $serverType = $serverConfig['type'];
+    $portType = $serverConfig['port_type'];
+    $panelUrl = $serverConfig['panel_url'];
+    $stmt->close();
+
+    // $rnd = rand(1111,99999);
+    // $remark = "{$srv_remark}-{$uid}-{$rnd}";
+    $remark = $payInfo['description'];
+    
+    if($portType == "auto"){
+        file_put_contents('settings/temp.txt',$port.'-'.$last_num);
+    }else{
+        $port = rand(1111,65000);
+    }
+    
+    if($inbound_id == 0){    
+        if($serverType == "marzban"){
+            $response = kzmPanelCall($server_id,$remark,fn()=>addMarzbanUser($server_id, $remark, $volume, $days, $fid));
+            if(!$response->success){
+                if($response->msg == "User already exists"){
+                    $remark .= rand(1111,99999);
+                    $response = kzmPanelCall($server_id,$remark,fn()=>addMarzbanUser($server_id, $remark, $volume, $days, $fid));
+                }
+            }
+        }else{
+            $response = kzmPanelCall($server_id,$remark,fn()=>addUser($server_id, $uniqid, $protocol, $port, $expire_microdate, $remark, $volume, $netType, 'none', $rahgozar, $fid)); 
+            if(!$response->success){
+                if(strstr($response->msg, "Duplicate email")) $remark .= RandomString();
+                elseif(strstr($response->msg, "Port already exists")) $port = rand(1111,65000);
+
+                $response = kzmPanelCall($server_id,$remark,fn()=>addUser($server_id, $uniqid, $protocol, $port, $expire_microdate, $remark, $volume, $netType, 'none', $rahgozar, $fid));
+            }
+        }
+    }else {
+        $response = kzmPanelCall($server_id,$remark,fn()=>addInboundAccount($server_id, $uniqid, $inbound_id, $expire_microdate, $remark, $volume, $limitip, null, $fid)); 
+        if(!$response->success){
+            if(strstr($response->msg, "Duplicate email")) $remark .= RandomString();
+
+            $response = kzmPanelCall($server_id,$remark,fn()=>addInboundAccount($server_id, $uniqid, $inbound_id, $expire_microdate, $remark, $volume, $limitip, null, $fid));
+        } 
+    }
+    
+    if(is_null($response)){
+        alert('❌ اتصال به سرور برقرار نیست لطفا به پشتیبان اطلاع دهید.');
+        if (!empty($GLOBALS['kzmAutoContext'])) throw new RuntimeException('عملیات سفارش کامل نشد.'); else exit;
+    }
+	if($response == "inbound not Found"){
+        alert("❌ | 🥺 سطر (inbound) با آیدی $inbound_id تو این سرور وجود نداره ، مدیر رو در جریان بزار ...");
+		if (!empty($GLOBALS['kzmAutoContext'])) throw new RuntimeException('عملیات سفارش کامل نشد.'); else exit;
+	}
+	if(!$response->success){
+        alert('❌با خطا مواجه شدید لطفا مجدد تلاش کنید اگر باز هم خطا گرفتید به پشتیبان پیام دهید .');
+        sendMessage("خطای سرور {$serverInfo['title']}:\n\n" . ($response->msg), null, null, $admin);
+        if (!empty($GLOBALS['kzmAutoContext'])) throw new RuntimeException('عملیات سفارش کامل نشد.'); else exit;
+    }
+    alert($mainValues['sending_config_to_user']);
+    
+    include_once __DIR__.'/phpqrcode/qrlib.php';
+    
+    if($serverType == "marzban"){
+        $uniqid = $token = str_replace("/sub/", "", $response->sub_link);
+        $subLink = $botState['subLinkState'] == "on"?$panelUrl . $response->sub_link:"";
+        $vraylink = [$subLink];
+        $vray_link= json_encode($response->vray_links);
+    }
+    else{
+        $token = RandomString(30);
+        $subLink = $botState['subLinkState']=="on"?$botUrl . "settings/subLink.php?token=" . $token:"";
+    
+        $vraylink = getConnectionLink($server_id, $uniqid, $protocol, $remark, $port, $netType, $inbound_id);
+        $vray_link= json_encode($vraylink);
+    }
+    if (!defined('IMAGE_WIDTH')) define('IMAGE_WIDTH',540);
+    if (!defined('IMAGE_HEIGHT')) define('IMAGE_HEIGHT',540);
+
+    foreach($vraylink as $vray_link){
+        $acc_text = "
+😍 سفارش جدید شما
+📡 پروتکل: $protocol
+🔮 نام سرویس: $remark
+🔋حجم سرویس: $volume گیگ
+⏰ مدت سرویس: $days روز⁮⁮ ⁮⁮
+" . ($botState['configLinkState'] != "off" && $serverType != "marzban"?"
+💝 config : <code>$vray_link</code>":"");
+if($botState['subLinkState'] == "on") $acc_text .= "
+\n🌐 subscription : <code>$subLink</code>";
+    
+        $file = RandomString() .".png";
+        $ecc = 'L';
+        $pixel_Size = 11;
+        $frame_Size = 0;
+    
+        QRcode::png($vray_link, $file, $ecc, $pixel_Size, $frame_Size);
+    	addBorderImage($file);
+    	
+    	$backgroundImage = imagecreatefromjpeg("settings/QRCode.jpg");
+        $qrImage = imagecreatefrompng($file);
+        
+        $qrSize = array('width' => imagesx($qrImage), 'height' => imagesy($qrImage));
+        imagecopy($backgroundImage, $qrImage, 300, 300 , 0, 0, $qrSize['width'], $qrSize['height']);
+        imagepng($backgroundImage, $file);
+        imagedestroy($backgroundImage);
+        imagedestroy($qrImage);
+
+    	sendPhoto($botUrl . $file, $acc_text,json_encode(['inline_keyboard'=>[[['text'=>$buttonValues['back_to_main'],'callback_data'=>"mainMenu"]]]]),"HTML", $uid);
+        unlink($file);
+    }
+    
+    
+    $agentBought = $payInfo['agent_bought'];
+	$stmt = $connection->prepare("INSERT INTO `orders_list` 
+	    (`userid`, `token`, `transid`, `fileid`, `server_id`, `inbound_id`, `remark`, `uuid`, `protocol`, `expire_date`, `link`, `amount`, `status`, `date`, `notif`, `rahgozar`, `agent_bought`)
+	    VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?,1, ?, 0, ?, ?);");
+    $stmt->bind_param("ssiiisssisiiii", $uid, $token, $fid, $server_id, $inbound_id, $remark, $uniqid, $protocol, $expire_date, $vray_link, $price, $date, $rahgozar, $agentBought);
+    $stmt->execute();
+    $order = $stmt->get_result();
+    $stmt->close();
+
+
+    if ($markup) unset($markup[count($markup)-1]);
+    $markup[] = [['text'=>"✅",'callback_data'=>"wizwizch"]];
+    $keys = json_encode(['inline_keyboard'=>array_values($markup)],488);
+
+    
+    $filename = $file_detail['title'];
+    $fileprice = number_format($file_detail['price']);
+    $stmt = $connection->prepare("SELECT * FROM `users` WHERE `userid`=?");
+    $stmt->bind_param("s", $uid);
+    $stmt->execute();
+    $user_detail= $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+
+
+
+    if($inbound_id == 0) {
+        $stmt = $connection->prepare("UPDATE `server_info` SET `ucount` = `ucount` - 1 WHERE `id`=?");
+        $stmt->bind_param("i", $server_id);
+        $stmt->execute();
+        $stmt->close();
+    }else{
+        $stmt = $connection->prepare("UPDATE `server_plans` SET `acount` = `acount` - 1 WHERE id=?");
+        $stmt->bind_param("i", $fid);
+        $stmt->execute();
+        $stmt->close();
+    }
+
+    $uname = $user_detail['name'];
+    $user_name = $user_detail['username'];
+    
+    if(true){ 
+        $keys = json_encode(['inline_keyboard'=>[
+            [
+                ['text'=>"به به 🛍",'callback_data'=>"wizwizch"]
+            ],
+            ]]);
+        $msg = str_replace(['USER-ID', 'USERNAME', 'NAME', 'PRICE', 'REMARK', 'FILENAME'],
+            [$uid, $user_name, $uname, $price, $remark,$filename], $mainValues['invite_buy_new_account']);
+        ownerSaleReport($uid,$price,"خرید", "کارت‌به‌کارت",$remark,$volume??null,$days??null,$filename??"",$serverInfo['title']??"");
+    }
+    
+}
+
+function kzmApproveBuy($match) {
+    global $connection,$from_id,$admin,$botState,$userInfo,$time,$buttonValues,$mainValues,$botUrl,$markup,$message_id,$chat_id;
+    $payInfo=kzmPaymentClaim($match[1], 'card', '/^(?:BUY_SUB|RENEW_SCONFIG)$/D');
+    if (empty($GLOBALS['kzmAutoContext'])) { setUser(); $userInfo['step']='none'; }
+
+
+    $uid = $payInfo['user_id'];
+    $fid = $payInfo['plan_id'];
+    $acctxt = '';
+    
+    
+    $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `id`=?");
+    $stmt->bind_param("i", $fid);
+    $stmt->execute();
+    $file_detail = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+    if(!is_array($file_detail)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
+
+    $days = $file_detail['days'];
+    $date = time();
+    $expire_microdate = floor(microtime(true) * 1000) + (864000 * $days * 100);
+    $expire_date = $date + (86400 * $days);
+    $type = $file_detail['type'];
+    $volume = $file_detail['volume'];
+    $protocol = $file_detail['protocol'];
+    $price = $payInfo['price'];
+    $server_id = $file_detail['server_id'];
+    $netType = $file_detail['type'];
+    $acount = $file_detail['acount'];
+    $inbound_id = $file_detail['inbound_id'];
+    $limitip = $file_detail['limitip'];
+    $rahgozar = $file_detail['rahgozar'];
+    $customPath = $file_detail['custom_path'];
+    $customPort = $file_detail['custom_port'];
+    $customSni = $file_detail['custom_sni'];
+
+    
+    if($payInfo['type'] == "RENEW_SCONFIG"){
+        $configInfo = json_decode($payInfo['description'],true);
+        $uuid = $configInfo['uuid'];
+        $remark = $configInfo['remark'];
+        $isMarzban = $configInfo['marzban'];
+        
+        $inbound_id = $payInfo['volume']; 
+        
+        if($isMarzban){
+            $response = kzmPanelCall($server_id,$remark,fn()=>editMarzbanConfig($server_id, ['remark'=>$remark, 'days'=>$days, 'volume' => $volume]));
+        }else{
+            if($inbound_id > 0)
+                $response = kzmPanelCall($server_id,$remark,fn()=>editClientTraffic($server_id, $inbound_id, $uuid, $volume, $days, "renew"));
+            else
+                $response = kzmPanelCall($server_id,$remark,fn()=>editInboundTraffic($server_id, $uuid, $volume, $days, "renew"));
+        }
+        
+    	if(is_null($response)){
+    		alert('🔻مشکل فنی در اتصال به سرور. لطفا به مدیریت اطلاع بدید',true);
+    		if (!empty($GLOBALS['kzmAutoContext'])) throw new RuntimeException('عملیات سفارش کامل نشد.'); else exit;
+    	}
+    	$stmt = $connection->prepare("INSERT INTO `increase_order` VALUES (NULL, ?, ?, ?, ?, ?, ?);");
+    	$stmt->bind_param("iiisii", $uid, $server_id, $inbound_id, $remark, $price, $time);
+    	$stmt->execute();
+    	$stmt->close();
+        if (empty($GLOBALS['kzmAutoContext'])) sendMessage(str_replace(["REMARK", "VOLUME", "DAYS"],[$remark, $volume, $days], $mainValues['renewed_config_to_user']), getMainKeys(),null,null);
+        sendMessage("✅سرویس $remark با موفقیت تمدید شد",null,null,$uid);
+    ownerSaleReport($uid,$price,"تمدید","کارت‌به‌کارت",$remark,$volume,$days);
+    }else{
+        $accountCount = $payInfo['agent_count'] != 0? $payInfo['agent_count']:1;
+        $eachPrice = $price / $accountCount;
+        
+        if($acount == 0 and $inbound_id != 0){
+            alert($mainValues['out_of_connection_capacity']);
+            if (!empty($GLOBALS['kzmAutoContext'])) throw new RuntimeException('عملیات سفارش کامل نشد.'); else exit;
+        }
+        if($inbound_id == 0) {
+            $stmt = $connection->prepare("SELECT * FROM `server_info` WHERE `id`=?");
+            $stmt->bind_param("i", $server_id);
+            $stmt->execute();
+            $server_info = $stmt->get_result()->fetch_assoc();
+            $stmt->close();
+    if(!is_array($server_info)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
+    
+            if($server_info['ucount'] <= 0){
+                alert($mainValues['out_of_server_capacity']);
+                if (!empty($GLOBALS['kzmAutoContext'])) throw new RuntimeException('عملیات سفارش کامل نشد.'); else exit;
+            }
+        }
+        
+        $stmt = $connection->prepare("SELECT * FROM `server_info` WHERE `id`=?");
+        $stmt->bind_param("i", $server_id);
+        $stmt->execute();
+        $serverInfo = $stmt->get_result()->fetch_assoc();
+        $srv_remark = $serverInfo['remark'];
+        $stmt->close();
+    
+        $stmt = $connection->prepare("SELECT * FROM `server_config` WHERE `id`=?");
+        $stmt->bind_param("i", $server_id);
+        $stmt->execute();
+        $serverConfig = $stmt->get_result()->fetch_assoc();
+        $serverType = $serverConfig['type'];
+        $portType = $serverConfig['port_type'];
+        $panelUrl = $serverConfig['panel_url'];
+        $stmt->close();
+    
+    
+        alert($mainValues['sending_config_to_user']);
+        include_once __DIR__.'/phpqrcode/qrlib.php';
+        if (!defined('IMAGE_WIDTH')) define('IMAGE_WIDTH',540);
+        if (!defined('IMAGE_HEIGHT')) define('IMAGE_HEIGHT',540);
+        for($i = 1; $i <= $accountCount; $i++){
+            $uniqid = generateRandomString(42,$protocol); 
+        
+            $savedinfo = file_get_contents('settings/temp.txt');
+            $savedinfo = explode('-',$savedinfo);
+            $port = $savedinfo[0] + 1;
+            $last_num = $savedinfo[1] + 1;
+    
+    
+            if($botState['remark'] == "digits"){
+                $rnd = rand(10000,99999);
+                $remark = "{$srv_remark}-{$rnd}";
+            }
+            elseif($botState['remark'] == "manual"){
+                $remark = $payInfo['description'];
+            }
+            else{
+                $rnd = rand(1111,99999);
+                $remark = "{$srv_remark}-{$uid}-{$rnd}";
+            }
+        
+            if($portType == "auto"){
+                file_put_contents('settings/temp.txt',$port.'-'.$last_num);
+            }else{
+                $port = rand(1111,65000);
+            }
+        
+            if($inbound_id == 0){   
+                if($serverType == "marzban"){
+                    $response = kzmPanelCall($server_id,$remark,fn()=>addMarzbanUser($server_id, $remark, $volume, $days, $fid));
+                    if(!$response->success){
+                        if($response->msg == "User already exists"){
+                            $remark .= rand(1111,99999);
+                            $response = kzmPanelCall($server_id,$remark,fn()=>addMarzbanUser($server_id, $remark, $volume, $days, $fid));
+                        }
+                    }
+                }
+                else{
+                    $response = kzmPanelCall($server_id,$remark,fn()=>addUser($server_id, $uniqid, $protocol, $port, $expire_microdate, $remark, $volume, $netType, 'none', $rahgozar, $fid)); 
+                    if(!$response->success){
+                        if(strstr($response->msg, "Duplicate email")) $remark .= RandomString();
+                        elseif(strstr($response->msg, "Port already exists")) $port = rand(1111,65000);
+
+                        $response = kzmPanelCall($server_id,$remark,fn()=>addUser($server_id, $uniqid, $protocol, $port, $expire_microdate, $remark, $volume, $netType, 'none', $rahgozar, $fid));
+                    }
+                }
+            }else {
+                $response = kzmPanelCall($server_id,$remark,fn()=>addInboundAccount($server_id, $uniqid, $inbound_id, $expire_microdate, $remark, $volume, $limitip, null, $fid)); 
+                if(!$response->success){
+                    if(strstr($response->msg, "Duplicate email")) $remark .= RandomString();
+
+                    $response = kzmPanelCall($server_id,$remark,fn()=>addInboundAccount($server_id, $uniqid, $inbound_id, $expire_microdate, $remark, $volume, $limitip, null, $fid));
+                } 
+            }
+            if(is_null($response)){
+                sendMessage('❌ اتصال به سرور برقرار نیست لطفا به پشتیبان اطلاع دهید.');
+                if (!empty($GLOBALS['kzmAutoContext'])) throw new RuntimeException('عملیات سفارش کامل نشد.'); else exit;
+            }
+        	if($response == "inbound not Found"){
+                sendMessage("❌ | 🥺 سطر (inbound) با آیدی $inbound_id تو این سرور وجود نداره ، مدیر رو در جریان بزار ...");
+        		if (!empty($GLOBALS['kzmAutoContext'])) throw new RuntimeException('عملیات سفارش کامل نشد.'); else exit;
+        	}
+        	if(!$response->success){
+                sendMessage('❌با خطا مواجه شدید لطفا مجدد تلاش کنید اگر باز هم خطا گرفتید به پشتیبان پیام دهید .');
+                sendMessage("خطای سرور {$serverInfo['title']}:\n\n" . ($response->msg), null, null, $admin);
+                if (!empty($GLOBALS['kzmAutoContext'])) throw new RuntimeException('عملیات سفارش کامل نشد.'); else exit;
+            }
+                
+            if($serverType == "marzban"){
+                $uniqid = $token = str_replace("/sub/", "", $response->sub_link);
+                $subLink = $botState['subLinkState'] == "on"?$panelUrl .$response->sub_link:"";
+                $vraylink = [$subLink];
+                $vray_link = json_encode($response->vray_links);
+            }
+            else{
+                $token = RandomString(30);
+                $subLink = $botState['subLinkState']=="on"?$botUrl . "settings/subLink.php?token=" . $token:"";
+        
+                $vraylink = getConnectionLink($server_id, $uniqid, $protocol, $remark, $port, $netType, $inbound_id, $rahgozar, $customPath, $customPort, $customSni);
+                $vray_link = json_encode($vraylink);
+            }
+            foreach($vraylink as $link){
+                $acc_text = "
+😍 سفارش جدید شما
+📡 پروتکل: $protocol
+🔮 نام سرویس: $remark
+🔋حجم سرویس: $volume گیگ
+⏰ مدت سرویس: $days روز
+" . ($botState['configLinkState'] != "off" && $serverType != "marzban"?"
+💝 config : <code>$link</code>":"");
+if($botState['subLinkState'] == "on") $acc_text .= "
+\n🌐 subscription : <code>$subLink</code>";
+            
+                $file = RandomString() .".png";
+                $ecc = 'L';
+                $pixel_Size = 11;
+                $frame_Size = 0;
+            
+                QRcode::png($link, $file, $ecc, $pixel_Size, $frame_Size);
+            	addBorderImage($file);
+            	
+            	
+	        	$backgroundImage = imagecreatefromjpeg("settings/QRCode.jpg");
+                $qrImage = imagecreatefrompng($file);
+                
+                $qrSize = array('width' => imagesx($qrImage), 'height' => imagesy($qrImage));
+                imagecopy($backgroundImage, $qrImage, 300, 300 , 0, 0, $qrSize['width'], $qrSize['height']);
+                imagepng($backgroundImage, $file);
+                imagedestroy($backgroundImage);
+                imagedestroy($qrImage);
+
+            	sendPhoto($botUrl . $file, $acc_text,json_encode(['inline_keyboard'=>[[['text'=>$buttonValues['back_to_main'],'callback_data'=>"mainMenu"]]]]),"HTML", $uid);
+                unlink($file);
+            }
+            $agent_bought = $payInfo['agent_bought'];
+    
+        	$stmt = $connection->prepare("INSERT INTO `orders_list` 
+        	    (`userid`, `token`, `transid`, `fileid`, `server_id`, `inbound_id`, `remark`, `uuid`, `protocol`, `expire_date`, `link`, `amount`, `status`, `date`, `notif`, `rahgozar`, `agent_bought`)
+        	    VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?,1, ?, 0, ?, ?);");
+            $stmt->bind_param("ssiiisssisiiii", $uid, $token, $fid, $server_id, $inbound_id, $remark, $uniqid, $protocol, $expire_date, $vray_link, $eachPrice, $date, $rahgozar, $agent_bought);
+            $stmt->execute();
+            $order = $stmt->get_result();
+            $stmt->close();
+        }
+        if (empty($GLOBALS['kzmAutoContext'])) sendMessage(str_replace(["REMARK", "VOLUME", "DAYS"],[$remark, $volume, $days], $mainValues['sent_config_to_user']), getMainKeys());
+        if($inbound_id == 0) {
+            $stmt = $connection->prepare("UPDATE `server_info` SET `ucount` = `ucount` - ? WHERE `id`=?");
+            $stmt->bind_param("ii", $accountCount, $server_id);
+            $stmt->execute();
+            $stmt->close();
+        }else{
+            $stmt = $connection->prepare("UPDATE `server_plans` SET `acount` = `acount` - ? WHERE id=?");
+            $stmt->bind_param("ii", $accountCount, $fid);
+            $stmt->execute();
+            $stmt->close();
+        }
+
+    }
+
+    if ($markup) unset($markup[count($markup)-1]);
+    $markup[] = [['text'=>"✅",'callback_data'=>"wizwizch"]];
+    $keys = json_encode(['inline_keyboard'=>array_values($markup)],488);
+
+    if($payInfo['type'] != "RENEW_SCONFIG"){
+        $filename = $file_detail['title'];
+        $fileprice = number_format($file_detail['price']);
+        $stmt = $connection->prepare("SELECT * FROM `users` WHERE `userid`=?");
+        $stmt->bind_param("s", $uid);
+        $stmt->execute();
+        $user_detail= $stmt->get_result()->fetch_assoc();
+        $stmt->close();
+    
+    
+    
+        $uname = $user_detail['name'];
+        $user_name = $user_detail['username'];
+        
+        if(true){
+            $keys = json_encode(['inline_keyboard'=>[
+                [
+                    ['text'=>"به به 🛍",'callback_data'=>"wizwizch"]
+                ],
+                ]]);
+                
+        $msg = str_replace(['USER-ID', 'USERNAME', 'NAME', 'PRICE', 'REMARK', 'FILENAME'],
+                    [$uid, $user_name, $uname, $price, $remark,$filename], $mainValues['invite_buy_new_account']);
+            
+            ownerSaleReport($uid,$price,"خرید", "کارت‌به‌کارت",$remark,$volume??null,$days??null,$filename??"",$serverInfo['title']??"");
+        }
+    }
+}
+
+function kzmApproveRenew($match) {
+    global $connection,$from_id,$admin,$botState,$userInfo,$time,$buttonValues,$mainValues,$botUrl,$markup,$message_id,$chat_id;
+    $payInfo=kzmPaymentClaim($match[1], 'card', '/^RENEW_ACCOUNT$/D');
+    $hash_id=$payInfo['hash_id'];
+
+
+    
+    $uid = $payInfo['user_id'];
+    $oid = $payInfo['plan_id'];
+    $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id` = ?");
+    $stmt->bind_param("i", $oid);
+    $stmt->execute();
+    $order = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+    if ((string)($order["userid"]??"") !== $GLOBALS["kzmActivePayment"]["uid"]) kzmStop("سفارش متعلق به این کاربر نیست.");
+    $fid = $order['fileid'];
+    $remark = $order['remark'];
+    $uuid = $order['uuid']??"0";
+    $server_id = $order['server_id'];
+    $inbound_id = $order['inbound_id'];
+    $expire_date = $order['expire_date'];
+    $expire_date = ($expire_date > $time) ? $expire_date : $time;
+    
+    $respd = kzmRenewSnapshotOrStop($payInfo,$order);
+    $fid = (int)$respd['id'];
+    $name = $respd['title'];
+    $days = $respd['days'];
+    $volume = $respd['volume'];
+    $price = $payInfo['price'];
+
+
+    if ($markup) unset($markup[count($markup)-1]);
+    $markup[] = [['text'=>"✅",'callback_data'=>"wizwizch"]];
+    $keys = json_encode(['inline_keyboard'=>array_values($markup)],488);
+
+    $stmt = $connection->prepare("SELECT * FROM server_config WHERE id=?");
+    $stmt->bind_param("i", $server_id);
+    $stmt->execute();
+    $server_info = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+    if(!is_array($server_info)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
+    $serverType = $server_info['type'];
+
+
+    if($serverType == "marzban"){
+        $response = kzmPanelCall($server_id,$remark,fn()=>editMarzbanConfig($server_id, ['remark'=>$remark, 'days'=>$days, 'volume' => $volume]));
+    }else{
+        if($inbound_id > 0)
+            $response = kzmPanelCall($server_id,$remark,fn()=>editClientTraffic($server_id, $inbound_id, $uuid, $volume, $days, "renew"));
+        else
+            $response = kzmPanelCall($server_id,$remark,fn()=>editInboundTraffic($server_id, $uuid, $volume, $days, "renew"));
+    }
+    
+	if(is_null($response)){
+		alert('🔻مشکل فنی در اتصال به سرور. لطفا به مدیریت اطلاع بدید',true);
+		if (!empty($GLOBALS['kzmAutoContext'])) throw new RuntimeException('عملیات سفارش کامل نشد.'); else exit;
+	}
+	$stmt = $connection->prepare("UPDATE `orders_list` SET `expire_date` = ?, `fileid` = ?, `notif` = 0 WHERE `id` = ?");
+	$newExpire = $time + $days * 86400;
+	$stmt->bind_param("iii", $newExpire, $fid, $oid);
+	$stmt->execute();
+	$stmt->close();
+	$stmt = $connection->prepare("INSERT INTO `increase_order` VALUES (NULL, ?, ?, ?, ?, ?, ?);");
+	$stmt->bind_param("iiisii", $uid, $server_id, $inbound_id, $remark, $price, $time);
+	$stmt->execute();
+	$stmt->close();
+    if (empty($GLOBALS['kzmAutoContext'])) sendMessage(str_replace(["REMARK", "VOLUME", "DAYS"],[$remark, $volume, $days], $mainValues['renewed_config_to_user']), getMainKeys(),null,null);
+    sendMessage("✅سرویس $remark با موفقیت تمدید شد",null,null,$uid);
+    ownerSaleReport($uid,$price,"تمدید","کارت‌به‌کارت",$remark,$volume,$days,$name);
+    if (empty($GLOBALS['kzmAutoContext'])) exit;
+    return;
+}
+
+function kzmApproveDay($match) {
+    global $connection,$from_id,$admin,$botState,$userInfo,$time,$buttonValues,$mainValues,$botUrl,$markup,$message_id,$chat_id;
+    $payParam=kzmPaymentClaim($match[1], 'card', '/^INCREASE_DAY_[0-9]+_[0-9]+$/D');
+    $payType=$payParam['type'];
+
+    
+
+
+    preg_match('/^INCREASE_DAY_(\d+)_(\d+)/',$payType,$increaseInfo);
+    $orderId = $increaseInfo[1];
+    
+    $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id` = ?");
+    $stmt->bind_param("i", $orderId);
+    $stmt->execute();
+    $orderInfo = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+    if ((string)($orderInfo["userid"]??"") !== $GLOBALS["kzmActivePayment"]["uid"]) kzmStop("سفارش متعلق به این کاربر نیست.");
+    if(!is_array($orderInfo)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
+    
+    $server_id = $orderInfo['server_id'];
+    $inbound_id = $orderInfo['inbound_id'];
+    $remark = $orderInfo['remark'];
+    $uuid = $orderInfo['uuid']??"0";
+    
+    $planid = $increaseInfo[2];
+
+    
+    $uid = $payParam['user_id'];
+    
+    $stmt = $connection->prepare("SELECT * FROM `increase_day` WHERE `id` = ?");
+    $stmt->bind_param("i", $planid);
+    $stmt->execute();
+    $res = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+    if(!is_array($res)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
+    $price = $payParam['price'];
+    $volume = $res['volume'];
+
+    $acctxt = '';
+    
+    $stmt = $connection->prepare("SELECT * FROM server_config WHERE id=?");
+    $stmt->bind_param("i", $server_id);
+    $stmt->execute();
+    $server_info = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+    if(!is_array($server_info)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
+    $serverType = $server_info['type'];
+    
+    if ($markup) unset($markup[count($markup)-1]);
+
+    if($serverType == "marzban"){
+        $response = kzmPanelCall($server_id,$remark,fn()=>editMarzbanConfig($server_id, ['remark'=>$remark, 'plus_day'=>$volume]));
+    }else{
+        if($inbound_id > 0) $response = kzmPanelCall($server_id,$remark,fn()=>editClientTraffic($server_id, $inbound_id, $uuid, 0, $volume));
+        else $response = kzmPanelCall($server_id,$remark,fn()=>editInboundTraffic($server_id, $uuid, 0, $volume));
+    }
+    
+    if($response->success){
+        $stmt = $connection->prepare("UPDATE `orders_list` SET `expire_date` = `expire_date` + ?, `notif` = 0 WHERE `uuid` = ?");
+        $newVolume = $volume * 86400;
+        $stmt->bind_param("is", $newVolume, $uuid);
+        $stmt->execute();
+        $stmt->close();
+        
+        $stmt = $connection->prepare("INSERT INTO `increase_order` VALUES (NULL, ?, ?, ?, ?, ?, ?);");
+        $newVolume = $volume * 86400;
+        $stmt->bind_param("iiisii", $uid, $server_id, $inbound_id, $remark, $price, $time);
+        $stmt->execute();
+        $stmt->close();
+        $markup[] = [['text' => '✅', 'callback_data' => "dontsendanymore"]];
+        $keys = json_encode(['inline_keyboard'=>array_values($markup)],488);
+
+        sendMessage("✅$volume روز به مدت زمان سرویس شما اضافه شد",null,null,$uid);
+    ownerSaleReport($uid,$price,"افزایش مدت","کارت‌به‌کارت",$remark,null,$volume);
+    }else {
+        alert("مشکل فنی در ارتباط با سرور. لطفا سلامت سرور را بررسی کنید",true);
+        if (!empty($GLOBALS['kzmAutoContext'])) throw new RuntimeException('عملیات سفارش کامل نشد.'); else exit;
+    }
+}
+
+function kzmApproveVolume($match) {
+    global $connection,$from_id,$admin,$botState,$userInfo,$time,$buttonValues,$mainValues,$botUrl,$markup,$message_id,$chat_id;
+    $payParam=kzmPaymentClaim($match[1], 'card', '/^INCREASE_VOLUME_[0-9]+_[0-9]+$/D');
+    $payType=$payParam['type'];
+
+
+
+    preg_match('/^INCREASE_VOLUME_(\d+)_(\d+)/',$payType, $increaseInfo);
+    $orderId = $increaseInfo[1];
+    
+    $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id` = ?");
+    $stmt->bind_param("i", $orderId);
+    $stmt->execute();
+    $orderInfo = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+    if ((string)($orderInfo["userid"]??"") !== $GLOBALS["kzmActivePayment"]["uid"]) kzmStop("سفارش متعلق به این کاربر نیست.");
+    if(!is_array($orderInfo)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
+    
+    $server_id = $orderInfo['server_id'];
+    $inbound_id = $orderInfo['inbound_id'];
+    $remark = $orderInfo['remark'];
+    $uuid = $orderInfo['uuid']??"0";
+    $planid = $increaseInfo[2];
+
+    $uid = $payParam['user_id'];
+    $stmt = $connection->prepare("SELECT * FROM `increase_plan` WHERE `id` = ?");
+    $stmt->bind_param("i",$planid);
+    $stmt->execute();
+    $res = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+    if(!is_array($res)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
+    $price = $payParam['price'];
+    $volume = $res['volume'];
+
+    $acctxt = '';
+    
+    $stmt = $connection->prepare("SELECT * FROM server_config WHERE id=?");
+    $stmt->bind_param("i", $server_id);
+    $stmt->execute();
+    $server_info = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+    if(!is_array($server_info)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
+    $serverType = $server_info['type'];
+
+    if($serverType == "marzban"){
+        $response = kzmPanelCall($server_id,$remark,fn()=>editMarzbanConfig($server_id, ['remark'=>$remark, 'plus_volume'=>$volume]));
+    }else{
+        if($inbound_id > 0) $response = kzmPanelCall($server_id,$remark,fn()=>editClientTraffic($server_id, $inbound_id, $uuid, $volume, 0));
+        else $response = kzmPanelCall($server_id,$remark,fn()=>editInboundTraffic($server_id, $uuid, $volume, 0));
+    }
+    
+    if($response->success){
+        $stmt = $connection->prepare("UPDATE `orders_list` SET `notif` = 0 WHERE `uuid` = ?");
+        $stmt->bind_param("s", $uuid);
+        $stmt->execute();
+        $stmt->close();
+        if ($markup) unset($markup[count($markup)-1]);
+        $markup[] = [['text' => '✅', 'callback_data' => "dontsendanymore"]];
+        $keys = json_encode(['inline_keyboard'=>array_values($markup)],488);
+
+        sendMessage("✅$volume گیگ به حجم سرویس شما اضافه شد",null,null,$uid);
+    $s=kzmSql("INSERT INTO increase_order VALUES (NULL,?,?,?,?,?,?)","iiisii",$uid,$server_id,$inbound_id,$remark,$price,$time);$s->close();
+        ownerSaleReport($uid,$price,"افزایش حجم","کارت‌به‌کارت",$remark,$volume);
+    }else {
+        alert("مشکل فنی در ارتباط با سرور. لطفا سلامت سرور را بررسی کنید",true);
+        if (!empty($GLOBALS['kzmAutoContext'])) throw new RuntimeException('عملیات سفارش کامل نشد.'); else exit;
+    }
+}
+
+if (defined('KZM_AUTO_CRON')) { kzmAutoRun(); kzmReferralDrain(microtime(true)+8); return; }
+
 if (kzmIsManager() && $data === 'receiptSupportSettings') {
     editText($message_id,'آیدی پشتیبان فعلی: '.receiptSupportId(),json_encode(['inline_keyboard'=>[[['text'=>'تغییر پشتیبان','callback_data'=>'receiptSupportEdit']],[['text'=>'بازگشت','callback_data'=>'managePanel']]]])); exit;
 }
@@ -1259,7 +2417,7 @@ if(kzmIsManager() && (string)$chat_id===(string)$from_id && preg_match('/^\/payr
     $id=(int)$resolve[1];$action=$resolve[2];$tx=false;
     try{
         kzmRequirePaymentSchema();
-        if($action==='done')kzmRRequireSchema();
+        if($action==='done'){kzmRRequireSchema();kzmReferralEnsureSchema();}
         $connection->begin_transaction();$tx=true;
         $s=kzmSql("SELECT p.state,p.user_id,p.price,l.method,l.amount,l.previous_state FROM pays p JOIN kzm_payment_log l ON l.pay_id=p.id WHERE p.id=? FOR UPDATE",'i',$id);
         $row=$s->get_result()->fetch_assoc();$s->close();
@@ -1275,8 +2433,10 @@ if(kzmIsManager() && (string)$chat_id===(string)$from_id && preg_match('/^\/payr
         $s=kzmSql("UPDATE pays SET state=? WHERE id=? AND state='review_required'",'si',$state,$id);
         $changed=$s->affected_rows;$s->close();if($changed!==1)throw new RuntimeException('state conflict');
         $s=kzmSql("UPDATE kzm_payment_log SET stage=?,detail=CONCAT_WS(CHAR(10),detail,?) WHERE pay_id=?",'ssi','manual_'.$action,'Manager verified: '.$from_id,$id);$s->close();
-        if($action==='done') kzmRRecord($id);
+        $referralCredited=false;
+        if($action==='done') {kzmRRecord($id);$referralCredited=kzmReferralSettle($id);}
         $connection->commit();$tx=false;
+        if($referralCredited) kzmReferralNotify($id,microtime(true)+12);
         sendMessage("تعیین تکلیف دستی سفارش #".$id." : ".$state,null,null);
         sendMessage("وضعیت سفارش شما توسط مدیریت بررسی شد: ".($action==='refund'?'مبلغ به کیف پول برگشت':($action==='retry'?'آماده پردازش مجدد':'تکمیل شده')),null,null,$row['user_id']);
         if($action==='done')kzmRNotifyResolvedSale($id,$row['user_id']);
@@ -1306,6 +2466,21 @@ if(preg_match("/^haveJoined(.*)/",$data,$match)){
         $text = $match[1];
     }
 }
+// Register the first invitation BEFORE the mandatory-channel gate.
+// Existing members cannot change their referrer by clicking a new invitation.
+if (($robotState!=='off' || kzmIsManager()) &&
+    (isset($update->message) || (isset($update->callback_query) && strpos((string)$data,'haveJoined')===0)) &&
+    (string)($chat_id??'')===(string)$from_id && ($chat_type??'private')==='private' &&
+    preg_match('/^\/start(?:@[A-Za-z0-9_]+)?(?:\s+([1-9][0-9]{0,18}))?\s*$/D',trim((string)$text),$startMatch)) {
+    if ($uinfo->num_rows===0) {
+        try { kzmReferralRegisterStart($startMatch[1]??null); }
+        catch(Throwable $e) {
+            error_log('KZM referral registration: '.$e->getMessage());
+            kzmStop('ثبت ورود شما موقتاً ممکن نشد. لطفاً دوباره /start را بزنید.');
+        }
+    }
+    $text='/start';
+}
 if (($joniedState== "kicked" || $joniedState== "left") && !kzmIsManager() && !receiptOperator()){
     sendMessage(str_replace("CHANNEL-ID", $channelLock, $mainValues['join_channel_message']), json_encode(['inline_keyboard'=>[
         [['text'=>$buttonValues['join_channel'],'url'=>"https://t.me/" . str_replace("@", "", $botState['lockChannel'])]],
@@ -1316,50 +2491,6 @@ if (($joniedState== "kicked" || $joniedState== "left") && !kzmIsManager() && !re
 if($robotState == "off" && !kzmIsManager()){
     sendMessage($mainValues['bot_is_updating']);
     exit();
-}
-if(isset($update->message) && preg_match('/^\/start(?:@[A-Za-z0-9_]+)?\s+([1-9][0-9]{0,18})\s*$/D',trim((string)$text),$startMatch)){
-    $inviter = $startMatch[1];
-    if($inviter < 0) exit();
-    if($uinfo->num_rows == 0 && $inviter != $from_id){
-        $stmt = $connection->prepare("SELECT * FROM `users` WHERE `userid` = ?");
-        $stmt->bind_param("i", $inviter);
-        $stmt->execute();
-        $inviterInfo = $stmt->get_result();
-        $stmt->close();
-        
-        if($inviterInfo->num_rows > 0){
-            $first_name = !empty($first_name)?$first_name:" ";
-            $username = !empty($username)?$username:" ";
-            if($uinfo->num_rows == 0){
-                $sql = "INSERT INTO `users` (`userid`, `name`, `username`, `refcode`, `wallet`, `date`, `refered_by`)
-                                    VALUES (?,?,?, 0,0,?,?)";
-                $stmt = $connection->prepare($sql);
-                $time = time();
-                $stmt->bind_param("issii", $from_id, $first_name, $username, $time, $inviter);
-                $stmt->execute();
-                $stmt->close();
-            }else{
-                $refcode = time();
-                $sql = "UPDATE `users` SET `refered_by` = ? WHERE `userid` = ?";
-                $stmt = $connection->prepare($sql);
-                $stmt->bind_param("si", $inviter, $from_id);
-                $stmt->execute();
-                $stmt->close();
-            }
-            $stmt = $connection->prepare("SELECT * FROM `users` WHERE `userid`=?");
-            $stmt->bind_param("i", $from_id);
-            $stmt->execute();
-            $uinfo = $stmt->get_result();
-            $userInfo = $uinfo->fetch_assoc();
-            $stmt->close();
-            
-            setUser("referedBy" . $inviter);
-            $userInfo['step'] = "referedBy" . $inviter;
-            sendMessage($mainValues['invited_user_joined_message'],null,null, $inviter);
-        }
-    }
-    
-    $text = "/start";
 }
 if($userInfo['phone'] == null && !receiptOperator() && !kzmIsManager() && $botState['requirePhone'] == "on"){
     if(isset($update->message->contact)){
@@ -1380,7 +2511,7 @@ if($userInfo['phone'] == null && !receiptOperator() && !kzmIsManager() && $botSt
             $text = "/start";
             
             $stmt = $connection->prepare("SELECT * FROM `users` WHERE `userid`=?");
-            $stmt->bind_param("i", $from_id);
+            $stmt->bind_param("s", $from_id);
             $stmt->execute();
             $uinfo = $stmt->get_result();
             $userInfo = $uinfo->fetch_assoc();
@@ -1397,6 +2528,323 @@ if($userInfo['phone'] == null && !receiptOperator() && !kzmIsManager() && $botSt
 		exit();
     }
 }
+
+// === KZM service search and flexible renewal ===
+function kzmSvcOrder($id,$owner=null) {
+    $rows=$owner===null
+        ? kzmRRows('SELECT * FROM orders_list WHERE id=? AND status=1','i',(int)$id)
+        : kzmRRows('SELECT * FROM orders_list WHERE id=? AND userid=? AND status=1','is',(int)$id,(string)$owner);
+    if(count($rows)!==1) throw new DomainException('سرویس یافت نشد یا دیگر در دسترس نیست.');
+    return $rows[0];
+}
+function kzmSvcServer($order) {
+    $rows=kzmRRows('SELECT * FROM server_config WHERE id=?','i',(int)$order['server_id']);
+    if(count($rows)!==1) throw new DomainException('سرور سرویس یافت نشد.');
+    return $rows[0];
+}
+function kzmSvcPlans($order) {
+    $server=kzmSvcServer($order);
+    // Same Marzban panel: all paid active plans, across categories and periods.
+    // Other panel types keep the old plan (no cross-inbound migration).
+    $sql="SELECT p.*, c.title AS category_title FROM server_plans p LEFT JOIN server_categories c ON c.id=p.catid WHERE p.server_id=? AND p.active=1 AND p.price>0 AND p.days>0 AND p.volume>=0";
+    if($server['type']!=='marzban') return kzmRRows($sql.' AND p.id=? ORDER BY p.id','ii',(int)$order['server_id'],(int)$order['fileid']);
+    return kzmRRows($sql.' ORDER BY p.catid,p.days,p.volume,p.id','i',(int)$order['server_id']);
+}
+function kzmSvcPlan($order,$pid) {
+    foreach(kzmSvcPlans($order) as $p) if((int)$p['id']===(int)$pid) return $p;
+    throw new DomainException('پلن انتخابی فعال یا قابل تمدید برای این سرویس نیست.');
+}
+function kzmRenewSnapshot($pay,$order) {
+    if((int)($order['status']??0)!==1 || $pay['type']!=='RENEW_ACCOUNT' || (string)$pay['user_id']!==(string)$order['userid'] || (int)$pay['plan_id']!==(int)$order['id'])
+        throw new DomainException('فاکتور متعلق به این سرویس نیست.');
+    $description=(string)($pay['description']??'');
+    if(preg_match('/^KZMRENEW:([1-9][0-9]*)$/D',$description,$m)) {
+        // Already-issued invoices retain the purchased volume/time, even if a plan is edited.
+        $pid=(int)$m[1];
+        $rows=kzmRRows('SELECT * FROM server_plans WHERE id=? AND server_id=?','ii',$pid,(int)$order['server_id']);
+        if(count($rows)!==1) throw new DomainException('پلن فاکتور حذف شده یا سرور آن تغییر کرده است؛ نیاز به بررسی مدیریت دارد.');
+        $p=$rows[0];
+        $p['volume']=(int)$pay['volume'];$p['days']=(int)$pay['day'];
+        if($p['volume']<0 || $p['days']<=0) throw new DomainException('مشخصات فاکتور تمدید نامعتبر است.');
+        return $p;
+    }
+    // Old pending/received receipts from before this update still work.
+    if(strpos($description,'KZMRENEW:')===0) throw new DomainException('شناسه پلن تمدید نامعتبر است.');
+    $rows=kzmRRows('SELECT * FROM server_plans WHERE id=? AND server_id=? AND active=1','ii',(int)$order['fileid'],(int)$order['server_id']);
+    if(count($rows)!==1) throw new DomainException('پلن فاکتور قدیمی یافت نشد.');
+    return $rows[0];
+}
+function kzmRenewSnapshotOrStop($pay,$order) {
+    try { return kzmRenewSnapshot($pay,$order); }
+    catch(DomainException $e) { kzmStop($e->getMessage()); }
+}
+function kzmRenewPlanId($pay,$order) { return (int)kzmRenewSnapshot($pay,$order)['id']; }
+function kzmSvcClientOrder($id) {
+    global $from_id,$botState;
+    if(($botState['sellState']??'')!=='on' && !kzmIsManager()) throw new DomainException('فروش و تمدید موقتاً غیرفعال است.');
+    if(($botState['renewAccountState']??'')!=='on') throw new DomainException('تمدید موقتاً غیرفعال است.');
+    $o=kzmSvcOrder($id,$from_id);
+    if((float)$o['amount']<=0 && empty($o['agent_bought'])) throw new DomainException('این سرویس قابل تمدید نیست.');
+    return $o;
+}
+function kzmSvcShow($msg,$rows,$edit=true,$parse=null) {
+    global $message_id;
+    $keys=json_encode(['inline_keyboard'=>$rows],JSON_UNESCAPED_UNICODE);
+    if($edit) {
+        $r=editText($message_id,$msg,$keys,$parse);
+        if($r->ok??false) return;
+        if(stripos((string)($r->description??''),'message is not modified')!==false) return;
+    }
+    sendMessage($msg,$keys,$parse);
+}
+function kzmSvcKey($text,$callback,$style=null) {
+    $key=['text'=>(string)$text,'callback_data'=>$callback];
+    if($style!==null)$key['style']=$style;
+    return [$key];
+}
+function kzmSvcRenewMenu($order,$adminMode=false,$category=null,$page=0) {
+    $prefix=$adminMode?'admSvc':'rnSvc';$oid=(int)$order['id'];
+    $plans=kzmSvcPlans($order);
+    $keys=[];$cats=[];
+    foreach($plans as $p) $cats[(int)$p['catid']]=$p['category_title']??'سایر پلن‌ها';
+    $back=$adminMode?'userOrderDetails'.$oid.'_0':'orderDetails'.$oid;
+    if($category===null) {
+        foreach($cats as $id=>$name)$keys[]=kzmSvcKey($name,$prefix.'Cat'.$oid.'_'.$id.'_0','success');
+        $keys[]=kzmSvcKey('بازگشت',$back,'danger');
+        kzmSvcShow($plans?'دسته‌بندی پلن تمدید را انتخاب کنید:':'هیچ پلن فعالی برای تمدید این سرویس موجود نیست.',$keys);
+        return;
+    }
+    $plans=array_values(array_filter($plans,static fn($p)=>(int)$p['catid']===(int)$category));
+    $page=max(0,(int)$page);$pageSize=20;
+    if($page>0 && $page*$pageSize>=count($plans))$page=0;
+    foreach(array_slice($plans,$page*$pageSize,$pageSize) as $p) {
+        $title=$p['title'].' | '.$p['volume'].' گیگ / '.$p['days'].' روز';
+        if(!$adminMode)$title.=' | '.kzmRMoney(kzmRPrice($p['price'],$p['id'],$order['server_id']));
+        $keys[]=kzmSvcKey($title,$prefix.'Plan'.$oid.'_'.(int)$p['id'],'success');
+    }
+    $nav=[];
+    if($page>0)$nav[]=['text'=>'◀','callback_data'=>$prefix.'Cat'.$oid.'_'.$category.'_'.($page-1)];
+    if(($page+1)*$pageSize<count($plans))$nav[]=['text'=>'▶','callback_data'=>$prefix.'Cat'.$oid.'_'.$category.'_'.($page+1)];
+    if($nav)$keys[]=$nav;
+    $keys[]=kzmSvcKey('بازگشت به دسته‌بندی‌ها',$adminMode?'admSvcRenew'.$oid:'renewAccount'.$oid,'danger');
+    kzmSvcShow(($cats[$category]??'پلن‌ها')."\nپلن جدید را انتخاب کنید. حجم و مدت از نو طبق پلن انتخابی تنظیم می‌شود؛ لینک قبلی حفظ خواهد شد.",$keys);
+}
+function kzmSvcInvoice($order,$p) {
+    global $from_id,$botState,$botUrl,$buttonValues,$userInfo;
+    $oid=(int)$order['id'];$pid=(int)$p['id'];$gross=(int)$p['price'];
+    $days=(int)$p['days'];$volume=(int)$p['volume'];
+    if($days<=0 || $volume<0 || $gross<=0) throw new DomainException('این پلن قابل تمدید نیست.');
+    $price=kzmRPrice($gross,$pid,$order['server_id']);
+    $outstanding=kzmRRows("SELECT id FROM pays WHERE user_id=? AND type='RENEW_ACCOUNT' AND plan_id=? AND (state IN ('have_sent','processing','review_required','sending_receipt') OR (state='pending' AND payid IS NOT NULL AND payid<>'')) LIMIT 1",'si',(string)$from_id,$oid);
+    if($outstanding)throw new DomainException('برای این سرویس یک تمدید در انتظار پرداخت یا بررسی است. ابتدا همان سفارش را تعیین تکلیف کنید.');
+    $hash=RandomString();
+    // Keep an existing sent receipt, processing or gateway invoice untouched.
+    $s=kzmSql("DELETE FROM pays WHERE user_id=? AND plan_id=? AND type='RENEW_ACCOUNT' AND state='pending' AND (payid IS NULL OR payid='')",'si',(string)$from_id,$oid);$s->close();
+    $s=kzmSql("INSERT INTO pays (hash_id,description,user_id,type,plan_id,volume,day,price,request_date,state,kzm_reward_gross) VALUES (?,?,?,'RENEW_ACCOUNT',?,?,?,?,?,'pending',?)",
+        'sssiiiiii',$hash,'KZMRENEW:'.$pid,(string)$from_id,$oid,$volume,$days,$price,time(),$gross);
+    $rowId=$s->insert_id;$s->close();
+    $keys=[];
+    if(($botState['cartToCartState']??'')==='on')$keys[]=kzmSvcKey('💳 کارت به کارت '.kzmRMoney($price),'payRenewWithCartToCart'.$hash,'success');
+    if(($botState['walletState']??'')==='on')$keys[]=kzmSvcKey('پرداخت با موجودی '.kzmRMoney($price),'payRenewWithWallet'.$hash,'success');
+    foreach(['nowPaymentOther'=>['nowpayment','now_payment_gateway'],'zarinpal'=>['zarinpal','zarinpal_gateway'],'nextpay'=>['nextpay','nextpay_gateway']] as $state=>$v)
+        if(($botState[$state]??'')==='on')$keys[]=[['text'=>$buttonValues[$v[1]],'url'=>$botUrl.'pay/?'.$v[0].'&hash_id='.$hash]];
+    foreach(['weSwapState'=>['weswap_gateway','payWithWeSwap'],'tronWallet'=>['tron_gateway','payWithTronWallet']] as $state=>$v)
+        if(($botState[$state]??'')==='on')$keys[]=kzmSvcKey($buttonValues[$v[0]],$v[1].$hash);
+    if(!kzmRFixedAgent($userInfo))$keys[]=kzmSvcKey('💫 کد تخفیف دارم','haveDiscountRenew_'.$oid.'_'.$rowId);
+    $keys[]=kzmSvcKey('بازگشت به انتخاب پلن','renewAccount'.$oid,'danger');
+    $msg="تمدید سرویس ".$order['remark']."\nپلن: ".$p['title']."\nحجم: ".$volume." گیگ | مدت: ".$days." روز\n".kzmRInvoiceText($gross,$price);
+    kzmSvcShow($msg,$keys);
+}
+function kzmSvcSearchTerms($input) {
+    $input=trim($input);$terms=[$input];
+    if(stripos($input,'vmess://')===0) {
+        $raw=substr($input,8);
+        $decoded=json_decode(base64_decode(strtr($raw,'-_','+/'),true)?:'',true);
+        if(is_array($decoded)) foreach(['ps','id'] as $k) if(!empty($decoded[$k])&&is_string($decoded[$k]))$terms[]=$decoded[$k];
+    } elseif(strpos($input,'://')!==false) {
+        $parts=parse_url($input);
+        if(is_array($parts)) {
+            if(!empty($parts['fragment']))$terms[]=rawurldecode($parts['fragment']);
+            if(!empty($parts['user']))$terms[]=rawurldecode($parts['user']);
+            if(preg_match('~/sub/([^/?#]+)~',(string)($parts['path']??''),$m))$terms[]=rawurldecode($m[1]);
+            parse_str($parts['query']??'',$q);if(isset($q['token'])&&is_string($q['token']))$terms[]=$q['token'];
+        }
+    }
+    return array_values(array_unique(array_filter($terms,static fn($t)=>is_string($t)&&strlen($t)>=2&&strlen($t)<=8192&&$t!=='0')));
+}
+function kzmSvcSearch($input) {
+    $terms=kzmSvcSearchTerms($input);
+    if(!$terms)throw new DomainException('حداقل دو کاراکتر از نام یا شناسه سرویس را ارسال کنید.');
+    $ors=[];$args=[];
+    foreach($terms as $term) {
+        $ors[]="(INSTR(LOWER(remark),LOWER(?))>0 OR uuid=? OR token=? OR INSTR(link,?)>0 OR INSTR(link,?)>0 OR userid=?)";
+        $encoded=json_encode($term,JSON_UNESCAPED_UNICODE);
+        array_push($args,$term,$term,$term,$term,substr($encoded,1,-1),$term);
+    }
+    $sql="SELECT id,remark,userid FROM orders_list WHERE status=1 AND (".implode(' OR ',$ors).") ORDER BY (LOWER(remark)=LOWER(?)) DESC,id DESC LIMIT 31";
+    $args[]=trim($input);
+    $rows=kzmRRows($sql,str_repeat('s',count($args)),...$args);
+    // VMess hides the real proxy UUID inside base64 JSON. Search decoded stored links only for UUID-shaped queries.
+    if(!$rows && preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iD',trim($input))) {
+        $stmt=kzmSql("SELECT id,remark,userid,link FROM orders_list WHERE status=1 AND INSTR(link,'vmess:')>0 ORDER BY id DESC");
+        $result=$stmt->get_result();
+        while($r=$result->fetch_assoc()){
+            foreach((array)json_decode($r['link'],true) as $link) {
+                if(!is_string($link)||stripos($link,'vmess://')!==0)continue;
+                $j=json_decode(base64_decode(strtr(substr($link,8),'-_','+/'),true)?:'',true);
+                if(is_array($j)&&strcasecmp((string)($j['id']??''),trim($input))===0){unset($r['link']);$rows[]=$r;break;}
+            }
+            if(count($rows)>=31)break;
+        }
+        $stmt->close();
+    }
+    return $rows;
+}
+function kzmSvcAdminDetails($id,$offset=0,$edit=true) {
+    kzmSvcOrder($id);
+    $d=getUserOrderDetailKeys($id,$offset);
+    if(!$d)throw new DomainException('سرویس یافت نشد.');
+    if($edit){
+        $r=editText($GLOBALS['message_id'],$d['msg'],$d['keyboard'],'HTML');
+        if(($r->ok??false)||stripos((string)($r->description??''),'message is not modified')!==false)return;
+    }
+    sendMessage($d['msg'],$d['keyboard'],'HTML');
+}
+function kzmSvcAdminConfirm($order,$action,$val=0) {
+    $oid=(int)$order['id'];$val=(int)$val;
+    $token=bin2hex(random_bytes(5));
+    $callback='admSvcDo'.$oid.'_'.$action.'_'.$val.'_'.$token;
+    setUser($callback);
+    $desc=['D'=>'افزایش '.$val.' روز','V'=>'افزایش '.$val.' گیگ','R'=>'تمدید و بازنشانی حجم و زمان','X'=>'حذف دائمی سرویس','S'=>'تغییر وضعیت سرویس'][$action];
+    if($action==='R'){
+        $p=kzmSvcPlan($order,$val);$desc.=': '.$p['title'].' | '.$p['volume'].' گیگ / '.$p['days'].' روز';
+    }
+    kzmSvcShow("سرویس: ".$order['remark']."\nعملیات: ".$desc."\nآیا تأیید می‌کنید؟",
+        [kzmSvcKey('تأیید عملیات',$callback,$action==='X'?'danger':'success'),kzmSvcKey('انصراف','userOrderDetails'.$oid.'_0','danger')],false);
+}
+function kzmSvcAdminDo($order,$action,$val,$callback) {
+    global $from_id,$connection,$admin;
+    $oid=(int)$order['id'];$sid=(int)$order['server_id'];$remark=$order['remark'];
+    if(kzmSvcServer($order)['type']!=='marzban')throw new DomainException('این عملیات مستقیم فقط برای مرزبان در دسترس است.');
+    $lock='kzm_'.substr(hash('sha256',(string)($GLOBALS['dbName']??'').'|'.$sid.'|'.$remark),0,56);
+    $s=kzmSql('SELECT GET_LOCK(?,0) AS acquired','s',$lock);$ok=(int)($s->get_result()->fetch_assoc()['acquired']??0);$s->close();
+    if($ok!==1)throw new DomainException('عملیات دیگری روی این سرویس در حال اجراست.');
+    try{
+        $s=kzmSql("UPDATE users SET step='none' WHERE userid=? AND step=?",'ss',(string)$from_id,$callback);
+        $changed=$s->affected_rows;$s->close();
+        if($changed!==1)throw new DomainException('این تأیید منقضی شده یا قبلاً انجام شده است.');
+        $order=kzmSvcOrder($oid);
+        if((int)$order['server_id']!==$sid || $order['remark']!==$remark)throw new DomainException('مشخصات سرویس تغییر کرده است.');
+        $unresolved=kzmRRows("SELECT id FROM pays WHERE user_id=? AND (state IN ('have_sent','processing','review_required','sending_receipt') OR (state='pending' AND payid IS NOT NULL AND payid<>'')) AND ((type='RENEW_ACCOUNT' AND plan_id=?) OR type REGEXP ?) LIMIT 1",'sis',(string)$order['userid'],$oid,'^INCREASE_(DAY|VOLUME)_'.$oid.'_[0-9]+$');
+        if($unresolved)throw new DomainException('این سرویس پرداخت در انتظار بررسی دارد؛ ابتدا آن را تعیین تکلیف کنید.');
+        $info=getMarzbanUser($sid,$remark);
+        if(!is_object($info)||($info->username??null)!==$remark)throw new DomainException('دسترسی قطعی به سرویس در مرزبان برقرار نشد؛ تغییری انجام نشد.');
+        if($action==='R') {
+            $p=kzmSvcPlan($order,$val);
+            $resp=editMarzbanConfig($sid,['remark'=>$remark,'days'=>(int)$p['days'],'volume'=>(int)$p['volume']]);
+        } elseif($action==='D') {
+            $resp=editMarzbanConfig($sid,['remark'=>$remark,'plus_day'=>$val]);
+        } elseif($action==='V') {
+            if((int)$info->data_limit===0)throw new DomainException('حجم این سرویس نامحدود است؛ افزایش حجم لازم نیست.');
+            $resp=editMarzbanConfig($sid,['remark'=>$remark,'plus_volume'=>$val]);
+        } elseif($action==='S') {
+            $resp=changeMarzbanState($sid,$remark);
+        } elseif($action==='X') {
+            $resp=deleteMarzban($sid,$remark);
+        } else throw new DomainException('عملیات نامعتبر است.');
+        if(!is_object($resp)||empty($resp->success))throw new DomainException('نتیجه عملیات مرزبان قطعی نیست؛ قبل از تلاش دوباره پنل را بررسی کنید.');
+        $connection->begin_transaction();
+        try{
+            if($action==='X') {
+                $s=kzmSql('DELETE FROM orders_list WHERE id=? AND server_id=? AND remark=?','iis',$oid,$sid,$remark);
+                $n=$s->affected_rows;$s->close();
+                if($n!==1)throw new RuntimeException('delete order mismatch');
+                $s=kzmSql('UPDATE server_info SET ucount=ucount+1 WHERE id=?','i',$sid);$s->close();
+            } elseif(in_array($action,['D','V','R'],true)) {
+                $new=getMarzbanUser($sid,$remark);
+                if(!is_object($new)||($new->username??null)!==$remark)throw new RuntimeException('panel confirmation unavailable');
+                $expiry=(int)($new->expire??0);
+                if($action==='R')$s=kzmSql('UPDATE orders_list SET fileid=?,expire_date=?,notif=0 WHERE id=?','iii',(int)$p['id'],$expiry,$oid);
+                else $s=kzmSql('UPDATE orders_list SET expire_date=?,notif=0 WHERE id=?','ii',$expiry,$oid);
+                $s->close();
+            }
+            $connection->commit();
+        }catch(Throwable $e){$connection->rollback();throw $e;}
+        error_log('KZM admin service action: actor='.$from_id.' order='.$oid.' action='.$action.' value='.$val);
+        sendMessage('✅ عملیات مدیریت با موفقیت انجام شد.',null,null);
+        if($action==='X') kzmSvcShow('سرویس حذف شد.',[kzmSvcKey('جستجوی سرویس دیگر','searchUsersConfig'),kzmSvcKey('بازگشت','managePanel','danger')],true);
+        else kzmSvcAdminDetails($oid,0,true);
+    }finally{
+        $s=kzmSql('SELECT RELEASE_LOCK(?)','s',$lock);$s->close();
+    }
+}
+function kzmSvcDispatch() {
+    global $data,$text,$update,$userInfo,$from_id,$chat_id,$chat_type,$buttonValues,$cancelKey,$removeKeyboard;
+    $cb=isset($update->callback_query);
+    $step=(string)($userInfo['step']??'');
+    $adminAction=$cb&&($data==='searchUsersConfig'||preg_match('/^(?:userOrderDetails|admSvc|delUserConfig|yesDeleteUserConfig|changeUserConfigState)/D',$data));
+    $adminInput=!$cb&&($step==='searchUsersConfig'||strpos($step,'admSvcInput')===0);
+    $renewAction=$cb&&preg_match('/^(?:renewAccount[0-9]+|rnSvc(?:Cat|Plan)[0-9_]+)$/D',$data);
+    if(!$adminAction&&!$adminInput&&!$renewAction)return;
+    if((string)$chat_id!==(string)$from_id||($chat_type??'private')!=='private')kzmStop('لطفاً در گفتگوی خصوصی ربات اقدام کنید.');
+    if(($adminAction||$adminInput)&&!kzmIsManager())kzmStop('دسترسی ندارید.');
+    if(!$cb&&($text===($buttonValues['cancel']??'')||$text===($buttonValues['back_to_main']??'')||preg_match('/^\/start\b/',$text)))return;
+    try{
+        if($renewAction) {
+            setUser();
+            if(preg_match('/^renewAccount(\d+)$/D',$data,$m))kzmSvcRenewMenu(kzmSvcClientOrder($m[1]));
+            elseif(preg_match('/^rnSvcCat(\d+)_(\d+)_(\d+)$/D',$data,$m))kzmSvcRenewMenu(kzmSvcClientOrder($m[1]),false,$m[2],$m[3]);
+            elseif(preg_match('/^rnSvcPlan(\d+)_(\d+)$/D',$data,$m)){$o=kzmSvcClientOrder($m[1]);kzmSvcInvoice($o,kzmSvcPlan($o,$m[2]));}
+            exit;
+        }
+        if($cb&&$data==='searchUsersConfig') {
+            setUser('searchUsersConfig');
+            sendMessage('نام کامل یا بخشی از نام کانفیگ، UUID، لینک کانفیگ، لینک سابسکریپشن یا آیدی عددی صاحب سرویس را ارسال کنید.',$cancelKey,null);exit;
+        }
+        if($adminInput&&$step==='searchUsersConfig'){
+            if(trim($text)==='')throw new DomainException('لطفاً عبارت متنی ارسال کنید.');
+            $rows=kzmSvcSearch($text);
+            if(!$rows){sendMessage('سرویسی با این مشخصات پیدا نشد. دوباره جستجو کنید.',$cancelKey,null);exit;}
+            setUser();sendMessage('نتیجه جستجو:',$removeKeyboard,null);
+            if(count($rows)===1){kzmSvcAdminDetails($rows[0]['id'],0,false);exit;}
+            $keys=[];
+            foreach(array_slice($rows,0,30) as $o)$keys[]=kzmSvcKey($o['remark'].' | '.$o['userid'],'userOrderDetails'.$o['id'].'_0');
+            $keys[]=kzmSvcKey('جستجوی جدید','searchUsersConfig');$keys[]=kzmSvcKey('بازگشت','managePanel','danger');
+            kzmSvcShow(count($rows)>30?'بیش از ۳۰ نتیجه؛ برای نتایج دقیق‌تر عبارت کامل‌تری وارد کنید.':'سرویس مورد نظر را انتخاب کنید:',$keys,false);exit;
+        }
+        if($cb&&preg_match('/^userOrderDetails(\d+)_(\d+)$/D',$data,$m)){
+            setUser();kzmSvcAdminDetails($m[1],(int)$m[2]);exit;
+        }
+        if($cb&&preg_match('/^admSvcRenew(\d+)$/D',$data,$m)){setUser();kzmSvcRenewMenu(kzmSvcOrder($m[1]),true);exit;}
+        if($cb&&preg_match('/^admSvcCat(\d+)_(\d+)_(\d+)$/D',$data,$m)){setUser();kzmSvcRenewMenu(kzmSvcOrder($m[1]),true,$m[2],$m[3]);exit;}
+        if($cb&&preg_match('/^admSvcPlan(\d+)_(\d+)$/D',$data,$m)){kzmSvcAdminConfirm(kzmSvcOrder($m[1]),'R',$m[2]);exit;}
+        if($cb&&preg_match('/^admSvc(Volume|Day)(\d+)$/D',$data,$m)){
+            $o=kzmSvcOrder($m[2]);$action=$m[1]==='Volume'?'V':'D';
+            setUser('admSvcInput'.$o['id'].'_'.$action);
+            sendMessage($action==='V'?'حجم افزایشی را به گیگابایت (عدد صحیح مثبت) ارسال کنید.':'مدت افزایشی را به روز (عدد صحیح مثبت) ارسال کنید.',$cancelKey,null);exit;
+        }
+        if($adminInput&&preg_match('/^admSvcInput(\d+)_([VD])$/D',$step,$m)){
+            $n=trim(strtr($text,['۰'=>'0','۱'=>'1','۲'=>'2','۳'=>'3','۴'=>'4','۵'=>'5','۶'=>'6','۷'=>'7','۸'=>'8','۹'=>'9','٠'=>'0','١'=>'1','٢'=>'2','٣'=>'3','٤'=>'4','٥'=>'5','٦'=>'6','٧'=>'7','٨'=>'8','٩'=>'9']));
+            if(!preg_match('/^[1-9][0-9]{0,5}$/D',$n)||(int)$n>($m[2]==='D'?3650:100000))throw new DomainException('عدد صحیح مثبت و معتبر ارسال کنید.');
+            sendMessage('مقدار دریافت شد.',$removeKeyboard,null);
+            kzmSvcAdminConfirm(kzmSvcOrder($m[1]),$m[2],(int)$n);exit;
+        }
+        if($cb&&preg_match('/^(?:admSvcDelete|delUserConfig|yesDeleteUserConfig)(\d+)$/D',$data,$m)){
+            // Old buttons now require a fresh single-use confirmation too.
+            $o=kzmSvcOrder($m[1]);if(kzmSvcServer($o)['type']==='marzban'){kzmSvcAdminConfirm($o,'X');exit;}return;
+        }
+        if($cb&&preg_match('/^(?:admSvcState|changeUserConfigState)(\d+)$/D',$data,$m)){
+            $o=kzmSvcOrder($m[1]);if(kzmSvcServer($o)['type']==='marzban'){kzmSvcAdminConfirm($o,'S');exit;}return;
+        }
+        if($cb&&preg_match('/^admSvcDo(\d+)_([DVRXS])_(\d+)_([a-f0-9]{10})$/D',$data,$m)){
+            kzmSvcAdminDo(kzmSvcOrder($m[1]),$m[2],(int)$m[3],$data);exit;
+        }
+        throw new DomainException('درخواست معتبر نیست.');
+    }catch(DomainException $e){kzmStop($e->getMessage());}
+    catch(Throwable $e){error_log('KZM service flow: '.$e->getMessage());kzmStop('عملیات کامل نشد. در صورت تغییر سرویس، قبل از تکرار، پنل مرزبان را بررسی کنید.');}
+}
+// === END KZM service search and flexible renewal ===
+
 kzmRDispatch();
 // KZM warning buttons: verify the current user owns the still-existing order
 // before entering the existing renewal/increase flows. Old warning buttons
@@ -1434,11 +2882,6 @@ if ($warningAction!==null) {
         $feature=['Renew'=>'renewAccountState','Volume'=>'increaseVolumeState','Day'=>'increaseTimeState'][$warningAction];
         if (($botState[$feature]??'')!=='on') kzmStop('این امکان در حال حاضر غیرفعال است.');
         if ((float)$warnOrder['amount']<=0 && empty($warnOrder['agent_bought'])) kzmStop('امکان خرید افزایشی برای این سرویس وجود ندارد.');
-        if ($warningAction==='Renew') {
-            $s=kzmSql('SELECT id FROM server_plans WHERE id=? AND active=1','s',(string)$warnOrder['fileid']);
-            $ok=$s->get_result()->num_rows===1;$s->close();
-            if (!$ok) kzmStop('پلن تمدید این سرویس دیگر موجود نیست.');
-        }
         if ($warnPlanId!==null) {
             $table=$warningAction==='Day'?'increase_day':'increase_plan';
             $s=kzmSql('SELECT id FROM '.$table.' WHERE id=?','s',$warnPlanId);
@@ -1452,6 +2895,117 @@ if ($warningAction!==null) {
         }
     } catch (Throwable $e) { error_log('KZM warn callback: '.$e->getMessage()); kzmStop('اطلاعات این سرویس موقتاً در دسترس نیست.'); }
 }
+
+
+// === KZM simplified account naming (standard + custom single purchases) ===
+function kzmNameStep($step) {
+    $step=(string)$step;
+    if(preg_match('/^enterAccountName([1-9][0-9]*)_([0-9]+)_(none|normal|one)(?::([a-f0-9]{12}))?$/D',$step,$m))
+        return ['plan'=>(int)$m[1],'cat'=>(int)$m[2],'type'=>$m[3],'nonce'=>$m[4]??'','custom'=>false];
+    if(preg_match('/^enterCustomPlanName([1-9][0-9]*)_([0-9]+)_([1-9][0-9]*)_([1-9][0-9]*)_(none|normal|one)(?::([a-f0-9]{12}))?$/D',$step,$m))
+        return ['plan'=>(int)$m[1],'cat'=>(int)$m[2],'type'=>$m[5],'nonce'=>$m[6]??'','custom'=>true];
+    return null;
+}
+function kzmNamePrompt($step,$error='') {
+    // A nonce binds each Telegram button to the current purchase, not an old message.
+    $base=explode(':',(string)$step,2)[0];
+    $nonce=bin2hex(random_bytes(6));
+    $state=$base.':'.$nonce;
+    if(!kzmNameStep($state)) kzmStop('درخواست خرید معتبر نیست.');
+    setUser($state);
+    $msg=($error!==''?$error."\n\n":'')."✏️ یک نام برای اشتراک خود وارد کنید بین (۳ تا ۲۰ کاراکتر) و همه کاراکتر ها مجاز میباشد .\n\n"
+        ."مثال: kazem0912\n\n"
+        ."اگه حوصله نداری دکمه زیرو بزن 😅";
+    sendMessage($msg,json_encode(['inline_keyboard'=>[
+        [['text'=>'🎲 انتخاب نام تصادفی','callback_data'=>'buyRandomName:'.$nonce]],
+        [['text'=>'انصراف از خرید','callback_data'=>'buyCancelName:'.$nonce]]
+    ]],JSON_UNESCAPED_UNICODE),null);
+}
+function kzmNameNormalize($input) {
+    $input=trim((string)$input);
+    // Count Unicode characters before normalization; no silent truncation.
+    if(!preg_match('/^.{3,20}$/usD',$input)) throw new DomainException('نام باید بین ۳ تا ۲۰ کاراکتر باشد.');
+    // Preserve ASCII letter case, digits and underscore. Convert unsupported
+    // punctuation/whitespace/non-Latin characters to compatible underscores.
+    $name=preg_replace('/[^A-Za-z0-9_]/u','_',$input);
+    if(!is_string($name)||!preg_match('/^[A-Za-z0-9_]{3,20}$/D',$name))
+        throw new DomainException('نام قابل تبدیل نیست؛ لطفاً دوباره تلاش کنید.');
+    // A name containing only symbols cannot identify a service meaningfully.
+    return preg_match('/[A-Za-z0-9]/',$name)?$name:'';
+}
+function kzmNameRandom($uid) {
+    // Exactly ten decimal digits, never starting with zero. No Telegram ID.
+    return (string)random_int(1,9).str_pad((string)random_int(0,999999999),9,'0',STR_PAD_LEFT);
+}
+function kzmNameExists($name,$server) {
+    $rows=kzmRRows('SELECT id FROM orders_list WHERE server_id=? AND remark=? LIMIT 1','is',(int)$server,$name);
+    if($rows)return true;
+    $rows=kzmRRows("SELECT p.id FROM pays p JOIN server_plans sp ON sp.id=p.plan_id WHERE p.type='BUY_SUB' AND sp.server_id=? AND p.description=? AND p.state IN ('pending','have_sent','sending_receipt','processing','review_required') LIMIT 1",'is',(int)$server,$name);
+    return (bool)$rows;
+}
+function kzmNameAllocate($input,$uid,$server,$automatic=false) {
+    $name=$automatic?'':kzmNameNormalize($input);
+    if($name!==''&&!kzmNameExists($name,$server))return $name;
+    // All automatically allocated names are ten digits, including duplicate
+    // manual-name fallbacks. Check services and outstanding invoices.
+    for($i=0;$i<8;$i++){
+        $candidate=kzmNameRandom($uid);
+        if(!kzmNameExists($candidate,$server))return $candidate;
+    }
+    throw new DomainException('انتخاب نام یکتا موقتاً ممکن نیست؛ دوباره تلاش کنید.');
+}
+function kzmNameClaim($step) {
+    global $from_id;
+    // Atomic single-use selection: parallel clicks cannot both consume a prompt.
+    $s=kzmSql("UPDATE users SET step='none' WHERE userid=? AND step=?",'ss',(string)$from_id,(string)$step);
+    $n=$s->affected_rows;$s->close();
+    if($n!==1)kzmStop('این درخواست قبلاً پردازش شده یا منقضی شده است.');
+}
+function kzmNameDispatch() {
+    global $update,$data,$text,$from_id,$chat_id,$chat_type,$userInfo,$botState,$buttonValues,$mainValues,$removeKeyboard;
+    $callback=isset($update->callback_query);
+    $step=(string)($userInfo['step']??'');
+    $state=kzmNameStep($step);
+    $isAction=$callback&&preg_match('/^buy(?:Random|Cancel)Name:/D',(string)$data);
+    if(!$isAction&&($callback||!$state||!isset($update->message->text)))return false;
+    if((string)$chat_id!==(string)$from_id||($chat_type??'private')!=='private')kzmStop('لطفاً در گفتگوی خصوصی ربات اقدام کنید.');
+    if($isAction) {
+        if(!preg_match('/^buy(Random|Cancel)Name:([a-f0-9]{12})$/D',$data,$m)||!$state||$state['nonce']===''||!hash_equals($state['nonce'],$m[2]))
+            kzmStop('این گزینه منقضی شده است؛ لطفاً پلن را دوباره انتخاب کنید.');
+        if($m[1]==='Cancel'){
+            kzmNameClaim($step);delMessage();
+            sendMessage($mainValues['waiting_message'],$removeKeyboard);
+            sendMessage($mainValues['reached_main_menu'],getMainKeys());exit;
+        }
+    }elseif($text===($buttonValues['cancel']??'')||$text===($buttonValues['back_to_main']??'')||preg_match('/^\//D',trim($text))) {
+        return false;
+    }
+    if(($botState['sellState']??'')!=='on'&&!kzmIsManager())kzmStop('فروش موقتاً غیرفعال است.');
+    if($state['type']==='one'&&(int)($userInfo['is_agent']??0)!==1&&!kzmIsManager())kzmStop('این گزینه مخصوص همکاران است.');
+    try{
+        $p=kzmRRows('SELECT server_id FROM server_plans WHERE id=? AND catid=? AND active=1','ii',$state['plan'],$state['cat']);
+        if(count($p)!==1)kzmStop('پلن فعال یافت نشد؛ لطفاً خرید را دوباره شروع کنید.');
+        $given=$text;
+        $name=kzmNameAllocate($given,$from_id,$p[0]['server_id'],$isAction);
+    }catch(DomainException $e){
+        // Reoffer the random button beside validation feedback.
+        kzmNamePrompt($step,$e->getMessage());exit;
+    }catch(Throwable $e){
+        error_log('KZM name selection: '.$e->getMessage());kzmStop('انتخاب نام موقتاً ممکن نیست.');
+    }
+    kzmNameClaim($step);
+    if($isAction){alert('نام تصادفی انتخاب شد.');delMessage();}
+    // The existing purchase flow consumes the chosen name, same as a manual
+    // reply. Do not treat the callback itself as a new plan-selection event.
+    $text=$name;$data='';
+    $GLOBALS['kzmNameChosen']=$name;
+    sendMessage('✅ نام اشتراک: '.$name,$removeKeyboard,null);
+    return true;
+}
+// === END KZM simplified account naming ===
+
+kzmSvcDispatch();
+$kzmNameAccepted=kzmNameDispatch();
 
 if(preg_match('/^\/([Ss]tart)/', $text) or $text == $buttonValues['back_to_main'] or $data == 'mainMenu') {
     setUser();
@@ -1521,8 +3075,8 @@ if($userInfo['step'] == "addNewAdmin" && kzmIsManager() && $text != $buttonValue
 }
 if(($data=="botSettings" or preg_match("/^changeBot(\w+)/",$data,$match)) && (kzmIsManager())){
     if($data!="botSettings"){
-        if($match[1] == "cartToCartAutoAcceptType") $newValue = $botState[$match[1]] == "0"?"1":($botState[$match[1]] == "1"?"2":0);
-        else $newValue = $botState[$match[1]]=="on"?"off":"on";
+        if($match[1] == "cartToCartAutoAcceptType") $newValue = ($botState[$match[1]]??"2") == "0"?"1":(($botState[$match[1]]??"2") == "1"?"2":0);
+        else $newValue = ($botState[$match[1]]??"off")=="on"?"off":"on";
         setSettings($match[1], $newValue);
     }
     editText($message_id,$mainValues['change_bot_settings_message'],getBotSettingKeys());
@@ -1922,7 +3476,8 @@ if($data=="editInviteAmount" && (kzmIsManager())){
     setUser($data);
 } 
 if($userInfo['step'] == "editInviteAmount" && (kzmIsManager())){
-    if(is_numeric($text)){
+    if(preg_match('/^[0-9]+$/D',trim((string)$text)) && kzmReferralAmount($text)!==null){
+        $text=(string)kzmReferralAmount($text);
         $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'INVITE_BANNER_AMOUNT'");
         $stmt->execute();
         $checkExist = $stmt->get_result();
@@ -1962,7 +3517,7 @@ if(preg_match('/^edit(RewaredTime|cartToCartAutoAcceptTime)/', $userInfo['step']
         sendMessage("لطفا عدد بفرستید");
         exit();
     }
-    elseif($text <0 ){
+    elseif($text <0 || ($match[1]==='cartToCartAutoAcceptTime' && (!preg_match('/^[0-9]+$/D',(string)$text) || (int)$text<1 || (int)$text>10080))){
         sendMessage("مقدار وارد شده معتبر نیست");
         exit();
     }
@@ -2323,20 +3878,7 @@ if(preg_match('/increaseWalletWithCartToCart(.*)/',$userInfo['step'], $match) an
     }
 }
 if(preg_match('/^approvePayment(.*)/',$data,$match) && receiptOperator()){
-    $payInfo=kzmPaymentClaim($match[1], 'card', '/^INCREASE_WALLET$/D');
-    $price=$payInfo['price']; $userId=$payInfo['user_id'];
-
-    
-
-    kzmCreditPayment();
-
-    sendMessage("افزایش حساب شما با موفقیت تأیید شد\n✅ مبلغ " . number_format($price). " تومان به حساب شما اضافه شد",null,null,$userId);
-    ownerSaleReport($userId,$price,"شارژ کیف پول","کارت‌به‌کارت");
-    
-    unset($markup[count($markup)-1]);
-    $markup[] = [['text' => '✅', 'callback_data' => "dontsendanymore"]];
-    $keys = json_encode(['inline_keyboard'=>array_values($markup)],488);
-
+    kzmApproveWallet($match);
 }
 if(preg_match('/^decPayment(.*)/',$data,$match) && receiptOperator()){
     unset($markup[count($markup)-1]);
@@ -2373,10 +3915,10 @@ if($data=="increaseUserWallet" && (kzmIsManager())){
 }
 if($userInfo['step'] == "increaseUserWallet" && (kzmIsManager()) && $text != $buttonValues['cancel']){
     if(is_numeric($text)){
-        $stmt = $connection->prepare("SELECT * FROM `users` WHERE `userid` = ?");
+        $stmt = $connection->prepare("SELECT COUNT(*) AS total FROM `users` WHERE `userid` = ?");
         $stmt->bind_param("i", $text);
         $stmt->execute();
-        $userCount = $stmt->get_result()->num_rows;
+        $userCount = (int)$stmt->get_result()->fetch_assoc()['total'];
         $stmt->close();
         if($userCount > 0){
             setUser("increaseWalletUser" . $text);
@@ -2411,10 +3953,10 @@ if($data=="decreaseUserWallet" && (kzmIsManager())){
 }
 if($userInfo['step'] == "decreaseUserWallet" && (kzmIsManager()) && $text != $buttonValues['cancel']){
     if(is_numeric($text)){
-        $stmt = $connection->prepare("SELECT * FROM `users` WHERE `userid` = ?");
+        $stmt = $connection->prepare("SELECT COUNT(*) AS total FROM `users` WHERE `userid` = ?");
         $stmt->bind_param("i", $text);
         $stmt->execute();
-        $userCount = $stmt->get_result()->num_rows;
+        $userCount = (int)$stmt->get_result()->fetch_assoc()['total'];
         $stmt->close();
         if($userCount > 0){
             setUser("decreaseWalletUser" . $text);
@@ -2543,10 +4085,10 @@ if(preg_match('/createAccServer(\d+)/',$data, $match) && (kzmIsManager()) ) {
         while ($file = $respd->fetch_assoc()){
             $id = $file['id'];
             $name = $file['title'];
-            $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `server_id`=? and `catid`=? and `active`=1");
+            $stmt = $connection->prepare("SELECT COUNT(*) AS total FROM `server_plans` WHERE `server_id`=? and `catid`=? and `active`=1");
             $stmt->bind_param("ii", $sid, $id);
             $stmt->execute();
-            $rowcount = $stmt->get_result()->num_rows; 
+            $rowcount = (int)$stmt->get_result()->fetch_assoc()['total']; 
             $stmt->close();
             if($rowcount>0) $keyboard[] = ['text' => "$name", 'callback_data' => "createAccCategory{$id}_{$sid}"];
         }
@@ -3293,20 +4835,6 @@ if($botState['subLinkState'] == "on") $acc_text .= "
         $stmt->close();
     }
     
-    if($userInfo['refered_by'] != null){
-        $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'INVITE_BANNER_AMOUNT'");
-        $stmt->execute();
-        $inviteAmount = $stmt->get_result()->fetch_assoc()['value']??0;
-        $stmt->close();
-        $inviterId = $userInfo['refered_by'];
-        
-        $stmt = $connection->prepare("UPDATE `users` SET `wallet` = `wallet` + ? WHERE `userid` = ?");
-        $stmt->bind_param("ii", $inviteAmount, $inviterId);
-        $stmt->execute();
-        $stmt->close();
-         
-        sendMessage("تبریک یکی از زیر مجموعه های شما خرید انجام داد شما مبلغ " . number_format($inviteAmount) . " تومان جایزه دریافت کردید",null,null,$inviterId);
-    }
     $keys = json_encode(['inline_keyboard'=>[
         [
             ['text'=>"بنازم خرید جدید ❤️",'callback_data'=>"wizwizch"]
@@ -3345,12 +4873,8 @@ if($botState['subLinkState'] == "on") $acc_text .= "
         $expire_date = $order['expire_date'];
         $expire_date = ($expire_date > $time) ? $expire_date : $time;
         
-        $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `id` = ? AND `active` = 1");
-        $stmt->bind_param("i", $fid);
-        $stmt->execute();
-        $respd = $stmt->get_result()->fetch_assoc();
-        $stmt->close();
-    if(!is_array($respd)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
+        $respd = kzmRenewSnapshotOrStop($payInfo,$order);
+    $fid = (int)$respd['id'];
         $name = $respd['title'];
         $days = $respd['days'];
         $volume = $respd['volume'];
@@ -3377,9 +4901,9 @@ if($botState['subLinkState'] == "on") $acc_text .= "
         	alert('🔻مشکل فنی در اتصال به سرور. لطفا به مدیریت اطلاع بدید',true);
         	exit;
         }
-        $stmt = $connection->prepare("UPDATE `orders_list` SET `expire_date` = ?, `notif` = 0 WHERE `id` = ?");
+        $stmt = $connection->prepare("UPDATE `orders_list` SET `expire_date` = ?, `fileid` = ?, `notif` = 0 WHERE `id` = ?");
         $newExpire = $time + $days * 86400;
-        $stmt->bind_param("ii", $newExpire, $oid);
+        $stmt->bind_param("iii", $newExpire, $fid, $oid);
         $stmt->execute();
         $stmt->close();
         $stmt = $connection->prepare("INSERT INTO `increase_order` VALUES (NULL, ?, ?, ?, ?, ?, ?);");
@@ -3396,7 +4920,7 @@ if($botState['subLinkState'] == "on") $acc_text .= "
     
         $msg = str_replace(['TYPE', "USER-ID", "USERNAME", "NAME", "PRICE", "REMARK", "VOLUME", "DAYS"],['کیف پول', $from_id, $username, $first_name, $price, $remark, $volume, $days], $mainValues['renew_account_request_message']);
     
-    ownerSaleReport($from_id,$price,"تمدید", "ارزی ریالی",$remark,$volume,$days);
+    ownerSaleReport($from_id,$price,"تمدید", "ارزی ریالی",$remark,$volume,$days,$name);
     }
     elseif(preg_match('/^INCREASE_DAY_(\d+)_(\d+)/',$payType, $increaseInfo)){
         $orderId = $increaseInfo[1];
@@ -3608,10 +5132,10 @@ if($userInfo['step'] == "messageToSpeceficUser" && $text != $buttonValues['cance
         sendMessage($mainValues['send_only_number']);
         exit();
     }
-    $stmt = $connection->prepare("SELECT * FROM `users` WHERE `userid` = ?");
+    $stmt = $connection->prepare("SELECT COUNT(*) AS total FROM `users` WHERE `userid` = ?");
     $stmt->bind_param("i", $text);
     $stmt->execute();
-    $usersCount = $stmt->get_result()->num_rows;
+    $usersCount = (int)$stmt->get_result()->fetch_assoc()['total'];
     $stmt->close();
 
     if($usersCount > 0 ){
@@ -3633,9 +5157,9 @@ if($data == 'message2All' and (kzmIsManager())){
         $offset = $sendInfo['offset']??0;
         $type = $sendInfo['type'];
         
-        $stmt = $connection->prepare("SELECT * FROM `users`");
+        $stmt = $connection->prepare("SELECT COUNT(*) AS total FROM `users`");
         $stmt->execute();
-        $usersCount = $stmt->get_result()->num_rows;
+        $usersCount = (int)$stmt->get_result()->fetch_assoc()['total'];
         $stmt->close();
 
         $leftMessages = $usersCount - $offset;
@@ -3711,9 +5235,9 @@ if($data=="forwardToAll" && (kzmIsManager())){
         $offset = $sendInfo['offset']??0;
         $type = $sendInfo['type'];
         
-        $stmt = $connection->prepare("SELECT * FROM `users`");
+        $stmt = $connection->prepare("SELECT COUNT(*) AS total FROM `users`");
         $stmt->execute();
-        $usersCount = $stmt->get_result()->num_rows;
+        $usersCount = (int)$stmt->get_result()->fetch_assoc()['total'];
         $stmt->close();
         
         $leftMessages = $usersCount - $offset;
@@ -3771,10 +5295,10 @@ if(preg_match('/selectServer(?<serverId>\d+)_(?<buyType>\w+)/',$data, $match) &&
         while ($file = $respd->fetch_assoc()){
             $id = $file['id'];
             $name = $file['title'];
-            $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `server_id`=? and `catid`=? and `active`=1");
+            $stmt = $connection->prepare("SELECT COUNT(*) AS total FROM `server_plans` WHERE `server_id`=? and `catid`=? and `active`=1");
             $stmt->bind_param("ii", $sid, $id);
             $stmt->execute();
-            $rowcount = $stmt->get_result()->num_rows; 
+            $rowcount = (int)$stmt->get_result()->fetch_assoc()['total']; 
             $stmt->close();
             if($rowcount>0) $keyboard[] = ['text' => "$name", 'callback_data' => "selectCategory{$id}_{$sid}_{$match['buyType']}"];
         }
@@ -3888,7 +5412,7 @@ if(preg_match('/selectCustomPlanGB(?<planId>\d+)_(?<categoryId>\d+)_(?<buyType>\
 	sendMessage(str_replace("DAY-PRICE", $price, $mainValues['customer_custome_plan_day']));
 	setUser("selectCustomPlanDay" . $id . "_" . $match['categoryId'] . "_" . $text . "_" . $match['buyType']);
 }
-if((preg_match('/selectCustomPlanDay(?<planId>\d+)_(?<categoryId>\d+)_(?<accountCount>\d+)_(?<buyType>\w+)/',$userInfo['step'], $match)) && ($botState['sellState']=="on" ||kzmIsManager()) && $text != $buttonValues['cancel']){
+if(!isset($update->callback_query) && (preg_match('/selectCustomPlanDay(?<planId>\d+)_(?<categoryId>\d+)_(?<accountCount>\d+)_(?<buyType>\w+)/',$userInfo['step'], $match)) && ($botState['sellState']=="on" ||kzmIsManager()) && $text != $buttonValues['cancel']){
     if(!is_numeric($text)){
         sendMessage("😡|لطفا فقط عدد ارسال کن");
         exit();
@@ -3906,22 +5430,14 @@ if((preg_match('/selectCustomPlanDay(?<planId>\d+)_(?<categoryId>\d+)_(?<account
         exit();
     }
 
-	sendMessage($mainValues['customer_custome_plan_name']);
-	setUser("enterCustomPlanName" . $match['planId'] . "_" . $match['categoryId'] . "_" . $match['accountCount'] . "_" . $text . "_" . $match['buyType']);
+    kzmNamePrompt("enterCustomPlanName" . $match['planId'] . "_" . $match['categoryId'] . "_" . $match['accountCount'] . "_" . $text . "_" . $match['buyType']);
+    exit;
 }
-if(preg_match('/^enterCustomPlanName(\d+)_(\d+)_(\d+)_(\d+)_(?<buyType>\w+)/',$userInfo['step'], $match) && ($botState['sellState']=="on" ||kzmIsManager()) && $text != $buttonValues['cancel']){
-    {
-        $id = $match[1];
-    	$call_id = $match[2];
-    	$volume = $match[3];
-        $days = $match[4];
-        if($match['buyType'] != "much"){
-            if(preg_match('/^[a-z]+[0-9]+$/',$text)){} else{
-                sendMessage($mainValues['incorrect_config_name']);
-                exit();
-            }
-        }
-    }
+if($kzmNameAccepted && preg_match('/^enterCustomPlanName(\d+)_(\d+)_(\d+)_(\d+)_(?<buyType>none|normal|one)(?::[a-f0-9]{12})?$/D',$userInfo['step'],$match) && ($botState['sellState']=="on" || kzmIsManager())){
+    $id = $match[1];
+    $call_id = $match[2];
+    $volume = $match[3];
+    $days = $match[4];
     $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `id`=? and `active`=1");
     $stmt->bind_param("i", $id);
     $stmt->execute();
@@ -3943,8 +5459,6 @@ if(preg_match('/^enterCustomPlanName(\d+)_(\d+)_(\d+)_(\d+)_(?<buyType>\w+)/',$u
 
     {
         $gross = (int)$volume * (int)$botState['gbPrice'] + (int)$days * (int)$botState['dayPrice'];
-        $gbPrice = kzmRPrice($botState['gbPrice'],$id,$sid);
-        $dayPrice = kzmRPrice($botState['dayPrice'],$id,$sid);
         if($gross<0 || $gross>2147483647) kzmStop('مبلغ سفارش خارج از محدوده است.');
         
         $agentBought = false;
@@ -3952,7 +5466,7 @@ if(preg_match('/^enterCustomPlanName(\d+)_(\d+)_(\d+)_(\d+)_(?<buyType>\w+)/',$u
             $agentBought = true;
         }
         
-        $price =  ($volume * $gbPrice) + ($days * $dayPrice);
+        $price = kzmRPrice($gross,$id,$sid);
         $hash_id = RandomString();
         $stmt = $connection->prepare("DELETE FROM `pays` WHERE `user_id` = ? AND `type` = 'BUY_SUB' AND `state` = 'pending' AND (`payid` IS NULL OR `payid` = '')");
         $stmt->bind_param("i", $from_id);
@@ -3983,6 +5497,7 @@ if(preg_match('/^enterCustomPlanName(\d+)_(\d+)_(\d+)_(\d+)_(?<buyType>\w+)/',$u
     $price = ($price == 0) ? 'رایگان' : number_format($price).' تومان ';
     sendMessage(str_replace(['VOLUME', 'DAYS', 'PLAN-NAME', 'PRICE', 'DESCRIPTION'], [$volume, $days, $name, $price, $desc], $mainValues['buy_subscription_detail']).$invoiceSummary,json_encode(['inline_keyboard'=>$keyboard]), "HTML");
     setUser();
+    exit;
 }
 if($data=="getTestAccount"){
     if($userInfo['freetrial'] != null && !kzmIsManager()){
@@ -4017,47 +5532,32 @@ if($data=="getTestAccount"){
         editText($message_id,"لطفا یکی از کلید های زیر را انتخاب کنید", json_encode(['inline_keyboard'=>$keyboard]), "HTML");
     }else alert("این بخش موقتا غیر فعال است");
 }
-if((preg_match('/selectPlan(\d+)_(\d+)_(?<buyType>\w+)/',$userInfo['step'], $match) ||
-     preg_match('/enterAccountName(\d+)_(\d+)_(?<buyType>\w+)/',$userInfo['step'], $match) ||
-     preg_match('/selectPlan(\d+)_(\d+)_(?<buyType>\w+)/',$data, $match)) &&
-     ($botState['sellState']=="on" ||kzmIsManager()) && $text != $buttonValues['cancel']){
-    if(isset($data)) delMessage();
-
-
-    if($botState['remark'] ==  "manual" && preg_match('/^selectPlan/',$data) && $match['buyType'] != "much"){
-        sendMessage($mainValues['customer_custome_plan_name'], $cancelKey);
-        setUser('enterAccountName' . $match[1] . "_" . $match[2] . "_" . $match['buyType']);
-        exit();
+$kzmPlanSelected=isset($update->callback_query) && preg_match('/^selectPlan(\d+)_(\d+)_(?<buyType>none|normal|one|much)$/D',$data,$match);
+$kzmPlanBulkInput=!isset($update->callback_query) && !$kzmNameAccepted && preg_match('/^selectPlan(\d+)_(\d+)_(?<buyType>much)$/D',$userInfo['step'],$bulkMatch);
+$kzmPlanNameInput=$kzmNameAccepted && preg_match('/^enterAccountName(\d+)_(\d+)_(?<buyType>none|normal|one)(?::[a-f0-9]{12})?$/D',$userInfo['step'],$nameMatch);
+if(($kzmPlanSelected || $kzmPlanBulkInput || $kzmPlanNameInput) &&
+    ($botState['sellState']=="on" || kzmIsManager()) && $text != $buttonValues['cancel']){
+    if($kzmPlanBulkInput)$match=$bulkMatch;
+    elseif($kzmPlanNameInput)$match=$nameMatch;
+    if($kzmPlanSelected)delMessage();
+    if($botState['remark']=="manual" && $kzmPlanSelected && $match['buyType']!="much"){
+        kzmNamePrompt('enterAccountName'.$match[1]."_".$match[2]."_".$match['buyType']);
+        exit;
     }
-
-    $remark = "";
-    if(preg_match("/selectPlan(\d+)_(\d+)_(\w+)/",$userInfo['step'])){
-        if($match['buyType'] == "much"){
-            if(is_numeric($text)){
-                if($text > 0){
-                    $accountCount = $text;
-                    setUser();
-                }else{sendMessage( $mainValues['send_positive_number']); exit(); }
-            }else{ sendMessage($mainValues['send_only_number']); exit(); }
-        }        
-    }
-    elseif(preg_match("/enterAccountName(\d+)_(\d+)/",$userInfo['step'])){
-        if(preg_match('/^[a-z]+[0-9]+$/',$text)){
-            $remark = $text;
-            setUser();
-        } else{
-            sendMessage($mainValues['incorrect_config_name']);
-            exit();
+    $remark="";
+    if($kzmPlanBulkInput){
+        if(!preg_match('/^[1-9][0-9]{0,5}$/D',(string)$text)){
+            sendMessage($mainValues['send_positive_number']);exit;
         }
-    }
-    else{
-        if($match['buyType'] == "much"){
-            setUser($data);
-            sendMessage($mainValues['enter_account_amount'], $cancelKey);
-            exit();
+        $accountCount=$text;setUser();
+    }elseif($kzmPlanNameInput){
+        $remark=$text; // validated and atomically consumed by kzmNameDispatch
+    }elseif($kzmPlanSelected){
+        if($match['buyType']=="much"){
+            setUser($data);sendMessage($mainValues['enter_account_amount'],$cancelKey);exit;
         }
+        setUser();
     }
-    
     
     $id = $match[1];
 	$call_id = $match[2];
@@ -4134,6 +5634,7 @@ if((preg_match('/selectPlan(\d+)_(\d+)_(?<buyType>\w+)/',$userInfo['step'], $mat
     }
     else $msg = str_replace(['PLAN-NAME', 'PRICE', 'DESCRIPTION'], [$name, $priceC, $desc], $mainValues['buy_subscription_detail']);
     sendMessage($msg.kzmRInvoiceText($gross,$price), json_encode(['inline_keyboard'=>$keyboard]), "HTML");
+    exit;
 }
 if(preg_match('/^payCustomWithWallet(.+)$/D',$data, $match)){
     $payInfo=kzmPaymentClaim($match[1], 'wallet', '/^BUY_SUB$/D');
@@ -4321,20 +5822,6 @@ if($botState['subLinkState'] == "on") $acc_text .= "
     }
 
     
-    if($userInfo['refered_by'] != null){
-        $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'INVITE_BANNER_AMOUNT'");
-        $stmt->execute();
-        $inviteAmount = $stmt->get_result()->fetch_assoc()['value']??0;
-        $stmt->close();
-        $inviterId = $userInfo['refered_by'];
-        
-        $stmt = $connection->prepare("UPDATE `users` SET `wallet` = `wallet` + ? WHERE `userid` = ?");
-        $stmt->bind_param("ii", $inviteAmount, $inviterId);
-        $stmt->execute();
-        $stmt->close();
-         
-        sendMessage("تبریک یکی از زیر مجموعه های شما خرید انجام داد شما مبلغ " . number_format($inviteAmount) . " تومان جایزه دریافت کردید",null,null,$inviterId);
-    }
     
     $agentBought = $payInfo['agent_bought'];
 	$stmt = $connection->prepare("INSERT INTO `orders_list` 
@@ -4368,7 +5855,7 @@ if($botState['subLinkState'] == "on") $acc_text .= "
 }
 if(preg_match('/^showQr(Sub|Config)(\d+)/',$data,$match)){
     $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `userid`=? AND `id`=?");
-    $stmt->bind_param("ii", $from_id, $match[2]);
+    $stmt->bind_param("si", $from_id, $match[2]);
     $stmt->execute();
     $order = $stmt->get_result()->fetch_assoc();
     $stmt->close();
@@ -4541,248 +6028,7 @@ if(preg_match('/payCustomWithCartToCart(.*)/',$userInfo['step'], $match) and $te
     }
 }
 if(preg_match('/^accCustom(.+)$/D',$data, $match) && receiptOperator() and $text != $buttonValues['cancel']){
-    $payInfo=kzmPaymentClaim($match[1], 'card', '/^BUY_SUB$/D');
-    setUser(); $userInfo['step']='none';
-
-    
-    $fid = $payInfo['plan_id'];
-    $volume = $payInfo['volume'];
-    $days = $payInfo['day'];
-    $uid = $payInfo['user_id'];
-
-    $acctxt = '';
-    
-    
-    $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `id`=?");
-    $stmt->bind_param("i", $fid);
-    $stmt->execute();
-    $file_detail = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-    if(!is_array($file_detail)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
-
-    $date = time();
-    $expire_microdate = floor(microtime(true) * 1000) + (864000 * $days * 100);
-    $expire_date = $date + (86400 * $days);
-    $type = $file_detail['type'];
-    $protocol = $file_detail['protocol'];
-    $price = $payInfo['price'];
-    $server_id = $file_detail['server_id'];
-    $netType = $file_detail['type'];
-    $acount = $file_detail['acount'];
-    $inbound_id = $file_detail['inbound_id'];
-    $limitip = $file_detail['limitip'];
-    $rahgozar = $file_detail['rahgozar'];
-
-    if($acount == 0 and $inbound_id != 0){
-        alert($mainValues['out_of_connection_capacity']);
-        exit;
-    }
-    if($inbound_id == 0) {
-        $stmt = $connection->prepare("SELECT * FROM `server_info` WHERE `id`=?");
-        $stmt->bind_param("i", $server_id);
-        $stmt->execute();
-        $server_info = $stmt->get_result()->fetch_assoc();
-        $stmt->close();
-    if(!is_array($server_info)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
-
-        if($server_info['ucount'] <= 0) {
-            alert($mainValues['out_of_server_capacity']);
-            exit;
-        }
-    }
-
-    $uniqid = generateRandomString(42,$protocol); 
-
-    $savedinfo = file_get_contents('settings/temp.txt');
-    $savedinfo = explode('-',$savedinfo);
-    $port = $savedinfo[0] + 1;
-    $last_num = $savedinfo[1] + 1;
-
-    $stmt = $connection->prepare("SELECT * FROM `server_info` WHERE `id`=?");
-    $stmt->bind_param("i", $server_id);
-    $stmt->execute();
-    $serverInfo = $stmt->get_result()->fetch_assoc();
-    $srv_remark = $serverInfo['remark'];
-    $stmt->close();
-
-    $stmt = $connection->prepare("SELECT * FROM `server_config` WHERE `id`=?");
-    $stmt->bind_param("i", $server_id);
-    $stmt->execute();
-    $serverConfig = $stmt->get_result()->fetch_assoc();
-    $serverType = $serverConfig['type'];
-    $portType = $serverConfig['port_type'];
-    $panelUrl = $serverConfig['panel_url'];
-    $stmt->close();
-
-    // $rnd = rand(1111,99999);
-    // $remark = "{$srv_remark}-{$uid}-{$rnd}";
-    $remark = $payInfo['description'];
-    
-    if($portType == "auto"){
-        file_put_contents('settings/temp.txt',$port.'-'.$last_num);
-    }else{
-        $port = rand(1111,65000);
-    }
-    
-    if($inbound_id == 0){    
-        if($serverType == "marzban"){
-            $response = kzmPanelCall($server_id,$remark,fn()=>addMarzbanUser($server_id, $remark, $volume, $days, $fid));
-            if(!$response->success){
-                if($response->msg == "User already exists"){
-                    $remark .= rand(1111,99999);
-                    $response = kzmPanelCall($server_id,$remark,fn()=>addMarzbanUser($server_id, $remark, $volume, $days, $fid));
-                }
-            }
-        }else{
-            $response = kzmPanelCall($server_id,$remark,fn()=>addUser($server_id, $uniqid, $protocol, $port, $expire_microdate, $remark, $volume, $netType, 'none', $rahgozar, $fid)); 
-            if(!$response->success){
-                if(strstr($response->msg, "Duplicate email")) $remark .= RandomString();
-                elseif(strstr($response->msg, "Port already exists")) $port = rand(1111,65000);
-
-                $response = kzmPanelCall($server_id,$remark,fn()=>addUser($server_id, $uniqid, $protocol, $port, $expire_microdate, $remark, $volume, $netType, 'none', $rahgozar, $fid));
-            }
-        }
-    }else {
-        $response = kzmPanelCall($server_id,$remark,fn()=>addInboundAccount($server_id, $uniqid, $inbound_id, $expire_microdate, $remark, $volume, $limitip, null, $fid)); 
-        if(!$response->success){
-            if(strstr($response->msg, "Duplicate email")) $remark .= RandomString();
-
-            $response = kzmPanelCall($server_id,$remark,fn()=>addInboundAccount($server_id, $uniqid, $inbound_id, $expire_microdate, $remark, $volume, $limitip, null, $fid));
-        } 
-    }
-    
-    if(is_null($response)){
-        alert('❌ اتصال به سرور برقرار نیست لطفا به پشتیبان اطلاع دهید.');
-        exit;
-    }
-	if($response == "inbound not Found"){
-        alert("❌ | 🥺 سطر (inbound) با آیدی $inbound_id تو این سرور وجود نداره ، مدیر رو در جریان بزار ...");
-		exit;
-	}
-	if(!$response->success){
-        alert('❌با خطا مواجه شدید لطفا مجدد تلاش کنید اگر باز هم خطا گرفتید به پشتیبان پیام دهید .');
-        sendMessage("خطای سرور {$serverInfo['title']}:\n\n" . ($response->msg), null, null, $admin);
-        exit;
-    }
-    alert($mainValues['sending_config_to_user']);
-    
-    include 'phpqrcode/qrlib.php';
-    
-    if($serverType == "marzban"){
-        $uniqid = $token = str_replace("/sub/", "", $response->sub_link);
-        $subLink = $botState['subLinkState'] == "on"?$panelUrl . $response->sub_link:"";
-        $vraylink = [$subLink];
-        $vray_link= json_encode($response->vray_links);
-    }
-    else{
-        $token = RandomString(30);
-        $subLink = $botState['subLinkState']=="on"?$botUrl . "settings/subLink.php?token=" . $token:"";
-    
-        $vraylink = getConnectionLink($server_id, $uniqid, $protocol, $remark, $port, $netType, $inbound_id);
-        $vray_link= json_encode($vraylink);
-    }
-    define('IMAGE_WIDTH',540);
-    define('IMAGE_HEIGHT',540);
-
-    foreach($vraylink as $vray_link){
-        $acc_text = "
-😍 سفارش جدید شما
-📡 پروتکل: $protocol
-🔮 نام سرویس: $remark
-🔋حجم سرویس: $volume گیگ
-⏰ مدت سرویس: $days روز⁮⁮ ⁮⁮
-" . ($botState['configLinkState'] != "off" && $serverType != "marzban"?"
-💝 config : <code>$vray_link</code>":"");
-if($botState['subLinkState'] == "on") $acc_text .= "
-\n🌐 subscription : <code>$subLink</code>";
-    
-        $file = RandomString() .".png";
-        $ecc = 'L';
-        $pixel_Size = 11;
-        $frame_Size = 0;
-    
-        QRcode::png($vray_link, $file, $ecc, $pixel_Size, $frame_Size);
-    	addBorderImage($file);
-    	
-    	$backgroundImage = imagecreatefromjpeg("settings/QRCode.jpg");
-        $qrImage = imagecreatefrompng($file);
-        
-        $qrSize = array('width' => imagesx($qrImage), 'height' => imagesy($qrImage));
-        imagecopy($backgroundImage, $qrImage, 300, 300 , 0, 0, $qrSize['width'], $qrSize['height']);
-        imagepng($backgroundImage, $file);
-        imagedestroy($backgroundImage);
-        imagedestroy($qrImage);
-
-    	sendPhoto($botUrl . $file, $acc_text,json_encode(['inline_keyboard'=>[[['text'=>$buttonValues['back_to_main'],'callback_data'=>"mainMenu"]]]]),"HTML", $uid);
-        unlink($file);
-    }
-    
-    
-    $agentBought = $payInfo['agent_bought'];
-	$stmt = $connection->prepare("INSERT INTO `orders_list` 
-	    (`userid`, `token`, `transid`, `fileid`, `server_id`, `inbound_id`, `remark`, `uuid`, `protocol`, `expire_date`, `link`, `amount`, `status`, `date`, `notif`, `rahgozar`, `agent_bought`)
-	    VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?,1, ?, 0, ?, ?);");
-    $stmt->bind_param("ssiiisssisiiii", $uid, $token, $fid, $server_id, $inbound_id, $remark, $uniqid, $protocol, $expire_date, $vray_link, $price, $date, $rahgozar, $agentBought);
-    $stmt->execute();
-    $order = $stmt->get_result();
-    $stmt->close();
-
-
-    unset($markup[count($markup)-1]);
-    $markup[] = [['text'=>"✅",'callback_data'=>"wizwizch"]];
-    $keys = json_encode(['inline_keyboard'=>array_values($markup)],488);
-
-    
-    $filename = $file_detail['title'];
-    $fileprice = number_format($file_detail['price']);
-    $stmt = $connection->prepare("SELECT * FROM `users` WHERE `userid`=?");
-    $stmt->bind_param("i", $uid);
-    $stmt->execute();
-    $user_detail= $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-
-
-    if($user_detail['refered_by'] != null){
-        $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'INVITE_BANNER_AMOUNT'");
-        $stmt->execute();
-        $inviteAmount = $stmt->get_result()->fetch_assoc()['value']??0;
-        $stmt->close();
-        $inviterId = $user_detail['refered_by'];
-        
-        $stmt = $connection->prepare("UPDATE `users` SET `wallet` = `wallet` + ? WHERE `userid` = ?");
-        $stmt->bind_param("ii", $inviteAmount, $inviterId);
-        $stmt->execute();
-        $stmt->close();
-         
-        sendMessage("تبریک یکی از زیر مجموعه های شما خرید انجام داد شما مبلغ " . number_format($inviteAmount) . " تومان جایزه دریافت کردید",null,null,$inviterId);
-    }
-
-    if($inbound_id == 0) {
-        $stmt = $connection->prepare("UPDATE `server_info` SET `ucount` = `ucount` - 1 WHERE `id`=?");
-        $stmt->bind_param("i", $server_id);
-        $stmt->execute();
-        $stmt->close();
-    }else{
-        $stmt = $connection->prepare("UPDATE `server_plans` SET `acount` = `acount` - 1 WHERE id=?");
-        $stmt->bind_param("i", $fid);
-        $stmt->execute();
-        $stmt->close();
-    }
-
-    $uname = $user_detail['name'];
-    $user_name = $user_detail['username'];
-    
-    if(true){ 
-        $keys = json_encode(['inline_keyboard'=>[
-            [
-                ['text'=>"به به 🛍",'callback_data'=>"wizwizch"]
-            ],
-            ]]);
-        $msg = str_replace(['USER-ID', 'USERNAME', 'NAME', 'PRICE', 'REMARK', 'FILENAME'],
-            [$uid, $user_name, $uname, $price, $remark,$filename], $mainValues['invite_buy_new_account']);
-        ownerSaleReport($uid,$price,"خرید", "کارت‌به‌کارت",$remark,$volume??null,$days??null,$filename??"",$serverTitle??"");
-    }
-    
+    kzmApproveCustom($match);
 }
 if(preg_match('/^payWithWallet(.+)$/D',$data, $match)){
     $payInfo=kzmPaymentClaim($match[1], 'wallet', '/^(?:BUY_SUB|RENEW_SCONFIG)$/D');
@@ -5029,20 +6275,6 @@ if($botState['subLinkState'] == "on") $acc_text .= "
         }
     
         delMessage($msg);
-        if($userInfo['refered_by'] != null){
-            $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'INVITE_BANNER_AMOUNT'");
-            $stmt->execute();
-            $inviteAmount = $stmt->get_result()->fetch_assoc()['value']??0;
-            $stmt->close();
-            $inviterId = $userInfo['refered_by'];
-            
-            $stmt = $connection->prepare("UPDATE `users` SET `wallet` = `wallet` + ? WHERE `userid` = ?");
-            $stmt->bind_param("ii", $inviteAmount, $inviterId);
-            $stmt->execute();
-            $stmt->close();
-             
-            sendMessage("تبریک یکی از زیر مجموعه های شما خرید انجام داد شما مبلغ " . number_format($inviteAmount) . " تومان جایزه دریافت کردید",null,null,$inviterId);
-        }
         if($inbound_id == 0) {
             $stmt = $connection->prepare("UPDATE `server_info` SET `ucount` = `ucount` - ? WHERE `id`=?");
             $stmt->bind_param("ii", $accountCount, $server_id);
@@ -5319,296 +6551,7 @@ if(preg_match('/^agencyApprove(\d+)_(\d+)/',$userInfo['step'],$match) && $text !
     }else sendMessage($mainValues['send_only_number']);
 }
 if(preg_match('/^accept(.+)$/D',$data, $match) and $text != $buttonValues['cancel'] && receiptOperator()){
-    $payInfo=kzmPaymentClaim($match[1], 'card', '/^(?:BUY_SUB|RENEW_SCONFIG)$/D');
-    setUser(); $userInfo['step']='none';
-
-
-    $uid = $payInfo['user_id'];
-    $fid = $payInfo['plan_id'];
-    $acctxt = '';
-    
-    
-    $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `id`=?");
-    $stmt->bind_param("i", $fid);
-    $stmt->execute();
-    $file_detail = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-    if(!is_array($file_detail)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
-
-    $days = $file_detail['days'];
-    $date = time();
-    $expire_microdate = floor(microtime(true) * 1000) + (864000 * $days * 100);
-    $expire_date = $date + (86400 * $days);
-    $type = $file_detail['type'];
-    $volume = $file_detail['volume'];
-    $protocol = $file_detail['protocol'];
-    $price = $payInfo['price'];
-    $server_id = $file_detail['server_id'];
-    $netType = $file_detail['type'];
-    $acount = $file_detail['acount'];
-    $inbound_id = $file_detail['inbound_id'];
-    $limitip = $file_detail['limitip'];
-    $rahgozar = $file_detail['rahgozar'];
-    $customPath = $file_detail['custom_path'];
-    $customPort = $file_detail['custom_port'];
-    $customSni = $file_detail['custom_sni'];
-
-    
-    if($payInfo['type'] == "RENEW_SCONFIG"){
-        $configInfo = json_decode($payInfo['description'],true);
-        $uuid = $configInfo['uuid'];
-        $remark = $configInfo['remark'];
-        $isMarzban = $configInfo['marzban'];
-        
-        $inbound_id = $payInfo['volume']; 
-        
-        if($isMarzban){
-            $response = kzmPanelCall($server_id,$remark,fn()=>editMarzbanConfig($server_id, ['remark'=>$remark, 'days'=>$days, 'volume' => $volume]));
-        }else{
-            if($inbound_id > 0)
-                $response = kzmPanelCall($server_id,$remark,fn()=>editClientTraffic($server_id, $inbound_id, $uuid, $volume, $days, "renew"));
-            else
-                $response = kzmPanelCall($server_id,$remark,fn()=>editInboundTraffic($server_id, $uuid, $volume, $days, "renew"));
-        }
-        
-    	if(is_null($response)){
-    		alert('🔻مشکل فنی در اتصال به سرور. لطفا به مدیریت اطلاع بدید',true);
-    		exit;
-    	}
-    	$stmt = $connection->prepare("INSERT INTO `increase_order` VALUES (NULL, ?, ?, ?, ?, ?, ?);");
-    	$stmt->bind_param("iiisii", $uid, $server_id, $inbound_id, $remark, $price, $time);
-    	$stmt->execute();
-    	$stmt->close();
-        sendMessage(str_replace(["REMARK", "VOLUME", "DAYS"],[$remark, $volume, $days], $mainValues['renewed_config_to_user']), getMainKeys(),null,null);
-        sendMessage("✅سرویس $remark با موفقیت تمدید شد",null,null,$uid);
-    ownerSaleReport($uid,$price,"تمدید","کارت‌به‌کارت",$remark,$volume,$days);
-    }else{
-        $accountCount = $payInfo['agent_count'] != 0? $payInfo['agent_count']:1;
-        $eachPrice = $price / $accountCount;
-        
-        if($acount == 0 and $inbound_id != 0){
-            alert($mainValues['out_of_connection_capacity']);
-            exit;
-        }
-        if($inbound_id == 0) {
-            $stmt = $connection->prepare("SELECT * FROM `server_info` WHERE `id`=?");
-            $stmt->bind_param("i", $server_id);
-            $stmt->execute();
-            $server_info = $stmt->get_result()->fetch_assoc();
-            $stmt->close();
-    if(!is_array($server_info)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
-    
-            if($server_info['ucount'] <= 0){
-                alert($mainValues['out_of_server_capacity']);
-                exit;
-            }
-        }
-        
-        $stmt = $connection->prepare("SELECT * FROM `server_info` WHERE `id`=?");
-        $stmt->bind_param("i", $server_id);
-        $stmt->execute();
-        $serverInfo = $stmt->get_result()->fetch_assoc();
-        $srv_remark = $serverInfo['remark'];
-        $stmt->close();
-    
-        $stmt = $connection->prepare("SELECT * FROM `server_config` WHERE `id`=?");
-        $stmt->bind_param("i", $server_id);
-        $stmt->execute();
-        $serverConfig = $stmt->get_result()->fetch_assoc();
-        $serverType = $serverConfig['type'];
-        $portType = $serverConfig['port_type'];
-        $panelUrl = $serverConfig['panel_url'];
-        $stmt->close();
-    
-    
-        alert($mainValues['sending_config_to_user']);
-        include 'phpqrcode/qrlib.php';
-        define('IMAGE_WIDTH',540);
-        define('IMAGE_HEIGHT',540);
-        for($i = 1; $i <= $accountCount; $i++){
-            $uniqid = generateRandomString(42,$protocol); 
-        
-            $savedinfo = file_get_contents('settings/temp.txt');
-            $savedinfo = explode('-',$savedinfo);
-            $port = $savedinfo[0] + 1;
-            $last_num = $savedinfo[1] + 1;
-    
-    
-            if($botState['remark'] == "digits"){
-                $rnd = rand(10000,99999);
-                $remark = "{$srv_remark}-{$rnd}";
-            }
-            elseif($botState['remark'] == "manual"){
-                $remark = $payInfo['description'];
-            }
-            else{
-                $rnd = rand(1111,99999);
-                $remark = "{$srv_remark}-{$uid}-{$rnd}";
-            }
-        
-            if($portType == "auto"){
-                file_put_contents('settings/temp.txt',$port.'-'.$last_num);
-            }else{
-                $port = rand(1111,65000);
-            }
-        
-            if($inbound_id == 0){   
-                if($serverType == "marzban"){
-                    $response = kzmPanelCall($server_id,$remark,fn()=>addMarzbanUser($server_id, $remark, $volume, $days, $fid));
-                    if(!$response->success){
-                        if($response->msg == "User already exists"){
-                            $remark .= rand(1111,99999);
-                            $response = kzmPanelCall($server_id,$remark,fn()=>addMarzbanUser($server_id, $remark, $volume, $days, $fid));
-                        }
-                    }
-                }
-                else{
-                    $response = kzmPanelCall($server_id,$remark,fn()=>addUser($server_id, $uniqid, $protocol, $port, $expire_microdate, $remark, $volume, $netType, 'none', $rahgozar, $fid)); 
-                    if(!$response->success){
-                        if(strstr($response->msg, "Duplicate email")) $remark .= RandomString();
-                        elseif(strstr($response->msg, "Port already exists")) $port = rand(1111,65000);
-
-                        $response = kzmPanelCall($server_id,$remark,fn()=>addUser($server_id, $uniqid, $protocol, $port, $expire_microdate, $remark, $volume, $netType, 'none', $rahgozar, $fid));
-                    }
-                }
-            }else {
-                $response = kzmPanelCall($server_id,$remark,fn()=>addInboundAccount($server_id, $uniqid, $inbound_id, $expire_microdate, $remark, $volume, $limitip, null, $fid)); 
-                if(!$response->success){
-                    if(strstr($response->msg, "Duplicate email")) $remark .= RandomString();
-
-                    $response = kzmPanelCall($server_id,$remark,fn()=>addInboundAccount($server_id, $uniqid, $inbound_id, $expire_microdate, $remark, $volume, $limitip, null, $fid));
-                } 
-            }
-            if(is_null($response)){
-                sendMessage('❌ اتصال به سرور برقرار نیست لطفا به پشتیبان اطلاع دهید.');
-                exit;
-            }
-        	if($response == "inbound not Found"){
-                sendMessage("❌ | 🥺 سطر (inbound) با آیدی $inbound_id تو این سرور وجود نداره ، مدیر رو در جریان بزار ...");
-        		exit;
-        	}
-        	if(!$response->success){
-                sendMessage('❌با خطا مواجه شدید لطفا مجدد تلاش کنید اگر باز هم خطا گرفتید به پشتیبان پیام دهید .');
-                sendMessage("خطای سرور {$serverInfo['title']}:\n\n" . ($response->msg), null, null, $admin);
-                exit;
-            }
-                
-            if($serverType == "marzban"){
-                $uniqid = $token = str_replace("/sub/", "", $response->sub_link);
-                $subLink = $botState['subLinkState'] == "on"?$panelUrl .$response->sub_link:"";
-                $vraylink = [$subLink];
-                $vray_link = json_encode($response->vray_links);
-            }
-            else{
-                $token = RandomString(30);
-                $subLink = $botState['subLinkState']=="on"?$botUrl . "settings/subLink.php?token=" . $token:"";
-        
-                $vraylink = getConnectionLink($server_id, $uniqid, $protocol, $remark, $port, $netType, $inbound_id, $rahgozar, $customPath, $customPort, $customSni);
-                $vray_link = json_encode($vraylink);
-            }
-            foreach($vraylink as $link){
-                $acc_text = "
-😍 سفارش جدید شما
-📡 پروتکل: $protocol
-🔮 نام سرویس: $remark
-🔋حجم سرویس: $volume گیگ
-⏰ مدت سرویس: $days روز
-" . ($botState['configLinkState'] != "off" && $serverType != "marzban"?"
-💝 config : <code>$link</code>":"");
-if($botState['subLinkState'] == "on") $acc_text .= "
-\n🌐 subscription : <code>$subLink</code>";
-            
-                $file = RandomString() .".png";
-                $ecc = 'L';
-                $pixel_Size = 11;
-                $frame_Size = 0;
-            
-                QRcode::png($link, $file, $ecc, $pixel_Size, $frame_Size);
-            	addBorderImage($file);
-            	
-            	
-	        	$backgroundImage = imagecreatefromjpeg("settings/QRCode.jpg");
-                $qrImage = imagecreatefrompng($file);
-                
-                $qrSize = array('width' => imagesx($qrImage), 'height' => imagesy($qrImage));
-                imagecopy($backgroundImage, $qrImage, 300, 300 , 0, 0, $qrSize['width'], $qrSize['height']);
-                imagepng($backgroundImage, $file);
-                imagedestroy($backgroundImage);
-                imagedestroy($qrImage);
-
-            	sendPhoto($botUrl . $file, $acc_text,json_encode(['inline_keyboard'=>[[['text'=>$buttonValues['back_to_main'],'callback_data'=>"mainMenu"]]]]),"HTML", $uid);
-                unlink($file);
-            }
-            $agent_bought = $payInfo['agent_bought'];
-    
-        	$stmt = $connection->prepare("INSERT INTO `orders_list` 
-        	    (`userid`, `token`, `transid`, `fileid`, `server_id`, `inbound_id`, `remark`, `uuid`, `protocol`, `expire_date`, `link`, `amount`, `status`, `date`, `notif`, `rahgozar`, `agent_bought`)
-        	    VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?,1, ?, 0, ?, ?);");
-            $stmt->bind_param("ssiiisssisiiii", $uid, $token, $fid, $server_id, $inbound_id, $remark, $uniqid, $protocol, $expire_date, $vray_link, $eachPrice, $date, $rahgozar, $agent_bought);
-            $stmt->execute();
-            $order = $stmt->get_result();
-            $stmt->close();
-        }
-        sendMessage(str_replace(["REMARK", "VOLUME", "DAYS"],[$remark, $volume, $days], $mainValues['sent_config_to_user']), getMainKeys());
-        if($inbound_id == 0) {
-            $stmt = $connection->prepare("UPDATE `server_info` SET `ucount` = `ucount` - ? WHERE `id`=?");
-            $stmt->bind_param("ii", $accountCount, $server_id);
-            $stmt->execute();
-            $stmt->close();
-        }else{
-            $stmt = $connection->prepare("UPDATE `server_plans` SET `acount` = `acount` - ? WHERE id=?");
-            $stmt->bind_param("ii", $accountCount, $fid);
-            $stmt->execute();
-            $stmt->close();
-        }
-
-    }
-
-    unset($markup[count($markup)-1]);
-    $markup[] = [['text'=>"✅",'callback_data'=>"wizwizch"]];
-    $keys = json_encode(['inline_keyboard'=>array_values($markup)],488);
-
-    if($payInfo['type'] != "RENEW_SCONFIG"){
-        $filename = $file_detail['title'];
-        $fileprice = number_format($file_detail['price']);
-        $stmt = $connection->prepare("SELECT * FROM `users` WHERE `userid`=?");
-        $stmt->bind_param("i", $uid);
-        $stmt->execute();
-        $user_detail= $stmt->get_result()->fetch_assoc();
-        $stmt->close();
-    
-        if($user_detail['refered_by'] != null){
-            $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'INVITE_BANNER_AMOUNT'");
-            $stmt->execute();
-            $inviteAmount = $stmt->get_result()->fetch_assoc()['value']??0;
-            $stmt->close();
-            $inviterId = $user_detail['refered_by'];
-            
-            $stmt = $connection->prepare("UPDATE `users` SET `wallet` = `wallet` + ? WHERE `userid` = ?");
-            $stmt->bind_param("ii", $inviteAmount, $inviterId);
-            $stmt->execute();
-            $stmt->close();
-             
-            sendMessage("تبریک یکی از زیر مجموعه های شما خرید انجام داد شما مبلغ " . number_format($inviteAmount) . " تومان جایزه دریافت کردید",null,null,$inviterId);
-        }
-    
-    
-        $uname = $user_detail['name'];
-        $user_name = $user_detail['username'];
-        
-        if(true){
-            $keys = json_encode(['inline_keyboard'=>[
-                [
-                    ['text'=>"به به 🛍",'callback_data'=>"wizwizch"]
-                ],
-                ]]);
-                
-        $msg = str_replace(['USER-ID', 'USERNAME', 'NAME', 'PRICE', 'REMARK', 'FILENAME'],
-                    [$uid, $user_name, $uname, $price, $remark,$filename], $mainValues['invite_buy_new_account']);
-            
-            ownerSaleReport($uid,$price,"خرید", "کارت‌به‌کارت",$remark,$volume??null,$days??null,$filename??"",$serverTitle??"");
-        }
-    }
+    kzmApproveBuy($match);
 }
 if(preg_match('/^decline(.+)$/D',$data,$match) && receiptOperator()){
     $s=kzmSql("SELECT hash_id FROM pays WHERE message_id=? AND chat_id=? AND state='have_sent'",'ss',(string)$message_id,(string)$from_id);
@@ -8113,7 +9056,7 @@ if(preg_match('/^wizwizplanacclist(\d+)/',$data,$match) and (kzmIsManager())){
     while($order = $res->fetch_assoc()){
 		$suid = $order['userid'];
 		$stmt = $connection->prepare("SELECT * FROM `users` WHERE `userid`=?");
-        $stmt->bind_param("i", $suid);
+        $stmt->bind_param("s", $suid);
         $stmt->execute();
         $ures = $stmt->get_result()->fetch_assoc();
         $stmt->close();
@@ -8354,20 +9297,20 @@ if(preg_match('/^wizwizplanrial(\d+)/',$userInfo['step'], $match) && (kzmIsManag
 }
 if(($data == 'mySubscriptions' || $data == "agentConfigsList" or preg_match('/(changeAgentOrder|changeOrdersPage)(\d+)/',$data, $match) )&& ($botState['sellState']=="on" || kzmIsManager())){
     $results_per_page = 50;
-    if($data == "agentConfigsList" || $match[1] == "changeAgentOrder") $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `userid`=? AND `status`=1");  
-    else $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `userid`=? AND `status`=1 AND `agent_bought` = 0");  
-    $stmt->bind_param("i", $from_id);
+    if($data == "agentConfigsList" || $match[1] == "changeAgentOrder") $stmt = $connection->prepare("SELECT COUNT(*) AS total FROM `orders_list` WHERE `userid`=? AND `status`=1");  
+    else $stmt = $connection->prepare("SELECT COUNT(*) AS total FROM `orders_list` WHERE `userid`=? AND `status`=1 AND `agent_bought` = 0");  
+    $stmt->bind_param("s", $from_id);
     $stmt->execute();
-    $number_of_result= $stmt->get_result()->num_rows;
+    $number_of_result= (int)$stmt->get_result()->fetch_assoc()['total'];
     $stmt->close();
 
     $number_of_page = ceil ($number_of_result / $results_per_page);
     $page = $match[2] ??1;
     $page_first_result = ($page-1) * $results_per_page;  
     
-    if($data == "agentConfigsList" || $match[1] == "changeAgentOrder") $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `userid`=? AND `status`=1 ORDER BY `id` DESC LIMIT ?, ?");
-    else $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `userid`=? AND `status`=1 AND `agent_bought` = 0 ORDER BY `id` DESC LIMIT ?, ?");
-    $stmt->bind_param("iii", $from_id, $page_first_result, $results_per_page);
+    if($data == "agentConfigsList" || $match[1] == "changeAgentOrder") $stmt = $connection->prepare("SELECT id,remark FROM `orders_list` WHERE `userid`=? AND `status`=1 ORDER BY `id` DESC LIMIT ?, ?");
+    else $stmt = $connection->prepare("SELECT id,remark FROM `orders_list` WHERE `userid`=? AND `status`=1 AND `agent_bought` = 0 ORDER BY `id` DESC LIMIT ?, ?");
+    $stmt->bind_param("sii", $from_id, $page_first_result, $results_per_page);
     $stmt->execute();
     $orders = $stmt->get_result();
     $stmt->close();
@@ -8406,7 +9349,7 @@ if(($data == 'mySubscriptions' || $data == "agentConfigsList" or preg_match('/(c
     }
     exit;
 }
-if($data=="searchAgentConfig" || $data == "searchMyConfig" || $data=="searchUsersConfig"){
+if($data=="searchAgentConfig" || $data == "searchMyConfig"){
     delMessage();
     sendMessage($mainValues['send_config_remark'],$cancelKey);
     setUser($data);
@@ -8415,7 +9358,7 @@ if(($userInfo['step'] == "searchAgentConfig" || $userInfo['step'] == "searchMyCo
     sendMessage($mainValues['please_wait_message'], $removeKeyboard);
     if($userInfo['step'] == "searchMyConfig") $condition = "AND `agent_bought` = 0";
     $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `userid` = ? AND `remark` LIKE CONCAT('%', ?, '%') $condition");
-    $stmt->bind_param("is", $from_id, $text);
+    $stmt->bind_param("ss", $from_id, $text);
     $stmt->execute();
     $orderId = $stmt->get_result()->fetch_assoc()['id'];
     $stmt->close();
@@ -8425,33 +9368,6 @@ if(($userInfo['step'] == "searchAgentConfig" || $userInfo['step'] == "searchMyCo
     else {
         sendMessage($keys['msg'], $keys['keyboard'], "HTML");
         setUser();
-    }
-}
-if(($userInfo['step'] == "searchUsersConfig" && $text != $buttonValues['cancel']) || preg_match('/^userOrderDetails(\d+)_(\d+)/',$data,$match)){
-    if(isset($data)){
-        $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id` = ?");
-        $stmt->bind_param("i", $match[1]);
-    }
-    else{
-        sendMessage($mainValues['please_wait_message'], $removeKeyboard); 
-        $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `remark` LIKE CONCAT('%', ?, '%')");
-        $stmt->bind_param("s", $text);
-    }
-    $stmt->execute();
-    $orderInfo = $stmt->get_result();
-    $stmt->close();
-    
-
-    if($orderInfo->num_rows == 0) sendMessage($mainValues['no_order_found']); 
-    else {
-        $orderId = $orderInfo->fetch_assoc()['id'];
-        $keys = getUserOrderDetailKeys($orderId, isset($data)?$match[2]:0);
-        if($keys == null) sendMessage($mainValues['no_order_found']); 
-        else{
-            if(!isset($data)) sendMessage($keys['msg'], $keys['keyboard'], "HTML");
-            else editText($message_id, $keys['msg'], $keys['keyboard'], "HTML");
-            setUser();
-        }
     }
 }
 if(preg_match('/^orderDetails(\d+)(_|)(?<offset>\d+|)/', $data, $match) && ($botState['sellState']=="on" || (kzmIsManager()))){
@@ -8813,7 +9729,7 @@ if(preg_match('/changAccountConnectionLink(\d+)/', $data,$match)){
 }
 
 
-if(preg_match('/changeUserConfigState(\d+)/', $data,$match)){
+if(preg_match('/^changeUserConfigState(\d+)$/D', $data,$match) && kzmIsManager()){
     alert($mainValues['please_wait_message']);
     $oid = $match[1];
 
@@ -8932,76 +9848,9 @@ if(preg_match('/changeAccProtocol(\d+)_(\d+)_(.*)/', $data,$match)){
     $keys = getOrderDetailKeys($from_id, $oid);
     editText($message_id, $keys['msg'], $keys['keyboard'],"HTML");
 }
-if(preg_match('/^renewAccount(\d+)$/D',$data,$match) && $text != $buttonValues['cancel']){
-    delMessage();
-
-    $oid = $match[1];
-    
-    $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id` = ?");
-    $stmt->bind_param("i", $oid);
-    $stmt->execute();
-    $order = $stmt->get_result();
-    $stmt->close();
-    if($order->num_rows == 0){
-        delMessage();
-        sendMessage($mainValues['config_not_found'], getMainKeys());
-        exit();
-    }
-    $order = $order->fetch_assoc();
-    $serverId = $order['server_id'];
-    $fid = $order['fileid'];
-    $agentBought = $order['agent_bought'];
-    
-    
-    $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `id` = ? AND `active` = 1");
-    $stmt->bind_param("i", $fid);
-    $stmt->execute();
-    $respd = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-    if(!$respd || (string)$order['userid']!==(string)$from_id) kzmStop('سرویس یا پلن معتبر نیست.');
-    $gross = (int)$respd['price'];
-    $price = kzmRPrice($gross,$fid,$serverId);
-    {
-        $hash_id = RandomString();
-        $stmt = $connection->prepare("DELETE FROM `pays` WHERE `user_id` = ? AND `type` = 'RENEW_ACCOUNT' AND `state` = 'pending' AND (`payid` IS NULL OR `payid` = '')");
-        $stmt->bind_param("i", $from_id);
-        $stmt->execute();
-        $stmt->close();
-        
-        $time = time();
-        $stmt = $connection->prepare("INSERT INTO `pays` (`hash_id`, `user_id`, `type`, `plan_id`, `volume`, `day`, `price`, `request_date`, `state`, `kzm_reward_gross`)
-                                    VALUES (?, ?, 'RENEW_ACCOUNT', ?, '0', '0', ?, ?, 'pending', ?)");
-        $stmt->bind_param("siiiii", $hash_id, $from_id, $oid, $price, $time, $gross);
-        $stmt->execute();
-        $rowId = $stmt->insert_id;
-        $stmt->close();
-    }
-
-    $invoiceSummary=kzmRInvoiceText($gross,$price);
-    if($price == 0) $price = "رایگان";
-    else $price .= " تومان";
-    $keyboard = array();
-    if($botState['cartToCartState'] == "on") $keyboard[] = [['text' => "💳 کارت به کارت مبلغ $price",  'callback_data' => "payRenewWithCartToCart$hash_id"]];
-    if($botState['nowPaymentOther'] == "on") $keyboard[] = [['text' => $buttonValues['now_payment_gateway'],  'url' => $botUrl . "pay/?nowpayment&hash_id=" . $hash_id]];
-    if($botState['zarinpal'] == "on") $keyboard[] = [['text' => $buttonValues['zarinpal_gateway'],  'url' => $botUrl . "pay/?zarinpal&hash_id=" . $hash_id]];
-    if($botState['nextpay'] == "on") $keyboard[] = [['text' => $buttonValues['nextpay_gateway'],  'url' => $botUrl . "pay/?nextpay&hash_id=" . $hash_id]];
-    if($botState['weSwapState'] == "on") $keyboard[] = [['text' => $buttonValues['weswap_gateway'],  'callback_data' => "payWithWeSwap" . $hash_id]];
-    if($botState['walletState'] == "on") $keyboard[] = [['text' => "پرداخت با موجودی مبلغ $price",  'callback_data' => "payRenewWithWallet$hash_id"]];
-    if($botState['tronWallet'] == "on") $keyboard[] = [['text' => $buttonValues['tron_gateway'],  'callback_data' => "payWithTronWallet" . $hash_id]];
-
-    if (!kzmRFixedAgent($userInfo)) $keyboard[] = [['text' => "💫کد تخفیف دارم",  'callback_data' => "haveDiscountRenew_" . $match[1] . "_" . $rowId]];
-
-    $keyboard[] = [['text'=>$buttonValues['cancel'], 'callback_data'=> "mainMenu"]];
-
-
-
-    sendMessage("لطفا با یکی از روش های زیر اکانت خود را تمدید کنید :".$invoiceSummary,json_encode([
-            'inline_keyboard' => $keyboard
-        ]));
-}
 if(preg_match('/payRenewWithCartToCart(.*)/',$data,$match)) {
     $candidate=kzmPaymentRow($match[1]);
-    if(!$candidate || (string)$candidate['user_id']!==(string)$from_id || $candidate['state']!=='pending') kzmStop('سفارش قابل پرداخت نیست.');
+    if(!$candidate || $candidate['type']!=='RENEW_ACCOUNT' || (string)$candidate['user_id']!==(string)$from_id || $candidate['state']!=='pending') kzmStop('سفارش قابل پرداخت نیست.');
     if(!empty($candidate['payid'])) kzmStop('برای این سفارش قبلاً درگاه پرداخت ایجاد شده است.');
 
     $stmt = $connection->prepare("SELECT * FROM `pays` WHERE `hash_id` = ?");
@@ -9043,9 +9892,10 @@ if(preg_match('/payRenewWithCartToCart(.*)/',$userInfo['step'],$match) and $text
         $stmt->bind_param("s", $match[1]);
         $stmt->execute();
         $payInfo = $stmt->get_result()->fetch_assoc();
-        $hash_id = $payInfo['hash_id'];
+        $hash_id = $payInfo['hash_id']??'';
         $stmt->close();
         
+        if(!$payInfo || $payInfo['type']!=='RENEW_ACCOUNT' || (string)$payInfo['user_id']!==(string)$from_id || $payInfo['state']!=='pending') kzmStop('فاکتور معتبر نیست.');
         $oid = $payInfo['plan_id'];
         
         $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id` = ?");
@@ -9053,17 +9903,15 @@ if(preg_match('/payRenewWithCartToCart(.*)/',$userInfo['step'],$match) and $text
         $stmt->execute();
         $order = $stmt->get_result()->fetch_assoc();
         $stmt->close();
+        if(!$order || (string)$order['userid']!==(string)$from_id) kzmStop('سرویس متعلق به شما نیست.');
         $fid = $order['fileid'];
         $remark = $order['remark'];
         $uid = $order['userid'];
         $userName = $userInfo['username'];
         $uname = $userInfo['name'];
         
-        $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `id` = ? AND `active` = 1");
-        $stmt->bind_param("i", $fid);
-        $stmt->execute();
-        $respd = $stmt->get_result()->fetch_assoc();
-        $stmt->close();
+        $respd = kzmRenewSnapshotOrStop($payInfo,$order);
+    $fid = (int)$respd['id'];
         $price = $payInfo['price'];
         $volume = $respd['volume'];
         $days = $respd['days'];
@@ -9074,6 +9922,7 @@ if(preg_match('/payRenewWithCartToCart(.*)/',$userInfo['step'],$match) and $text
         
         $msg = str_replace(['TYPE', "USER-ID", "USERNAME", "NAME", "PRICE", "REMARK", "VOLUME", "DAYS"],['کارت به کارت', $from_id, $username, $first_name, $price, $remark, $volume, $days], $mainValues['renew_account_request_message']);
     
+        $msg .= "\n📦 پلن انتخابی: ".kzmREscape($respd['title']);
         $keyboard = json_encode([
             'inline_keyboard' => [
                 [
@@ -9092,78 +9941,7 @@ if(preg_match('/payRenewWithCartToCart(.*)/',$userInfo['step'],$match) and $text
     }
 }
 if(preg_match('/^approveRenewAcc(.+)$/D',$data,$match) && receiptOperator()){
-    $payInfo=kzmPaymentClaim($match[1], 'card', '/^RENEW_ACCOUNT$/D');
-    $hash_id=$payInfo['hash_id'];
-
-
-    
-    $uid = $payInfo['user_id'];
-    $oid = $payInfo['plan_id'];
-    $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id` = ?");
-    $stmt->bind_param("i", $oid);
-    $stmt->execute();
-    $order = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-    if ((string)($order["userid"]??"") !== $GLOBALS["kzmActivePayment"]["uid"]) kzmStop("سفارش متعلق به این کاربر نیست.");
-    $fid = $order['fileid'];
-    $remark = $order['remark'];
-    $uuid = $order['uuid']??"0";
-    $server_id = $order['server_id'];
-    $inbound_id = $order['inbound_id'];
-    $expire_date = $order['expire_date'];
-    $expire_date = ($expire_date > $time) ? $expire_date : $time;
-    
-    $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `id` = ? AND `active` = 1");
-    $stmt->bind_param("i", $fid);
-    $stmt->execute();
-    $respd = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-    if(!is_array($respd)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
-    $name = $respd['title'];
-    $days = $respd['days'];
-    $volume = $respd['volume'];
-    $price = $payInfo['price'];
-
-
-    unset($markup[count($markup)-1]);
-    $markup[] = [['text'=>"✅",'callback_data'=>"wizwizch"]];
-    $keys = json_encode(['inline_keyboard'=>array_values($markup)],488);
-
-    $stmt = $connection->prepare("SELECT * FROM server_config WHERE id=?");
-    $stmt->bind_param("i", $server_id);
-    $stmt->execute();
-    $server_info = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-    if(!is_array($server_info)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
-    $serverType = $server_info['type'];
-
-
-    if($serverType == "marzban"){
-        $response = kzmPanelCall($server_id,$remark,fn()=>editMarzbanConfig($server_id, ['remark'=>$remark, 'days'=>$days, 'volume' => $volume]));
-    }else{
-        if($inbound_id > 0)
-            $response = kzmPanelCall($server_id,$remark,fn()=>editClientTraffic($server_id, $inbound_id, $uuid, $volume, $days, "renew"));
-        else
-            $response = kzmPanelCall($server_id,$remark,fn()=>editInboundTraffic($server_id, $uuid, $volume, $days, "renew"));
-    }
-    
-	if(is_null($response)){
-		alert('🔻مشکل فنی در اتصال به سرور. لطفا به مدیریت اطلاع بدید',true);
-		exit;
-	}
-	$stmt = $connection->prepare("UPDATE `orders_list` SET `expire_date` = ?, `notif` = 0 WHERE `id` = ?");
-	$newExpire = $time + $days * 86400;
-	$stmt->bind_param("ii", $newExpire, $oid);
-	$stmt->execute();
-	$stmt->close();
-	$stmt = $connection->prepare("INSERT INTO `increase_order` VALUES (NULL, ?, ?, ?, ?, ?, ?);");
-	$stmt->bind_param("iiisii", $uid, $server_id, $inbound_id, $remark, $price, $time);
-	$stmt->execute();
-	$stmt->close();
-    sendMessage(str_replace(["REMARK", "VOLUME", "DAYS"],[$remark, $volume, $days], $mainValues['renewed_config_to_user']), getMainKeys(),null,null);
-    sendMessage("✅سرویس $remark با موفقیت تمدید شد",null,null,$uid);
-    ownerSaleReport($uid,$price,"تمدید","کارت‌به‌کارت",$remark,$volume,$days);
-    exit;
+    kzmApproveRenew($match);
 }
 if(preg_match('/decRenewAcc(.*)/',$data,$match) && receiptOperator()){
     kzmReceiptReject($match[1]);
@@ -9236,12 +10014,8 @@ if(preg_match('/^payRenewWithWallet(.+)$/D', $data,$match)){
     $expire_date = $order['expire_date'];
     $expire_date = ($expire_date > $time) ? $expire_date : $time;
     
-    $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `id` = ? AND `active` = 1");
-    $stmt->bind_param("i", $fid);
-    $stmt->execute();
-    $respd = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-    if(!is_array($respd)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
+    $respd = kzmRenewSnapshotOrStop($payInfo,$order);
+    $fid = (int)$respd['id'];
     $name = $respd['title'];
     $days = $respd['days'];
     $volume = $respd['volume'];
@@ -9271,9 +10045,9 @@ if(preg_match('/^payRenewWithWallet(.+)$/D', $data,$match)){
 		alert('🔻مشکل فنی در اتصال به سرور. لطفا به مدیریت اطلاع بدید',true);
 		exit;
 	}
-	$stmt = $connection->prepare("UPDATE `orders_list` SET `expire_date` = ?, `notif` = 0 WHERE `id` = ?");
+	$stmt = $connection->prepare("UPDATE `orders_list` SET `expire_date` = ?, `fileid` = ?, `notif` = 0 WHERE `id` = ?");
 	$newExpire = $time + $days * 86400;
-	$stmt->bind_param("ii", $newExpire, $oid);
+	$stmt->bind_param("iii", $newExpire, $fid, $oid);
 	$stmt->execute();
 	$stmt->close();
 	$stmt = $connection->prepare("INSERT INTO `increase_order` VALUES (NULL, ?, ?, ?, ?, ?, ?);");
@@ -9290,7 +10064,7 @@ if(preg_match('/^payRenewWithWallet(.+)$/D', $data,$match)){
         ]]);
     $msg = str_replace(['TYPE', "USER-ID", "USERNAME", "NAME", "PRICE", "REMARK", "VOLUME", "DAYS"],['کیف پول', $from_id, $username, $first_name, $price, $remark, $volume, $days], $mainValues['renew_account_request_message']);
 
-    ownerSaleReport($from_id,$price,"تمدید", "کیف پول",$remark,$volume,$days);
+    ownerSaleReport($from_id,$price,"تمدید", "کیف پول",$remark,$volume,$days,$name);
     exit;
 }
 if(preg_match('/switchLocation(.+)_(.+)_(.+)_(.+)/', $data,$match)){
@@ -9576,8 +10350,8 @@ if(preg_match('/switchServer(.+)_(.+)/',$data,$match)){
     $server_title = $stmt->get_result()->fetch_assoc()['title'];
     $stmt->close();
     
-    $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `userid` = ? AND `status` = 1 ORDER BY `id` DESC");
-    $stmt->bind_param("i", $from_id);
+    $stmt = $connection->prepare("SELECT id,remark FROM `orders_list` WHERE `userid` = ? AND `status` = 1 ORDER BY `id` DESC");
+    $stmt->bind_param("s", $from_id);
     $stmt->execute();
     $orders = $stmt->get_result();
     $stmt->close();
@@ -9929,82 +10703,7 @@ if(preg_match('/payIncreaseDayWithCartToCart(.*)/',$userInfo['step'], $match) an
 
 }
 if(preg_match('/^approveIncreaseDay(.+)$/D',$data,$match) && receiptOperator()){
-    $payParam=kzmPaymentClaim($match[1], 'card', '/^INCREASE_DAY_[0-9]+_[0-9]+$/D');
-    $payType=$payParam['type'];
-
-    
-
-
-    preg_match('/^INCREASE_DAY_(\d+)_(\d+)/',$payType,$increaseInfo);
-    $orderId = $increaseInfo[1];
-    
-    $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id` = ?");
-    $stmt->bind_param("i", $orderId);
-    $stmt->execute();
-    $orderInfo = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-    if ((string)($orderInfo["userid"]??"") !== $GLOBALS["kzmActivePayment"]["uid"]) kzmStop("سفارش متعلق به این کاربر نیست.");
-    if(!is_array($orderInfo)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
-    
-    $server_id = $orderInfo['server_id'];
-    $inbound_id = $orderInfo['inbound_id'];
-    $remark = $orderInfo['remark'];
-    $uuid = $orderInfo['uuid']??"0";
-    
-    $planid = $increaseInfo[2];
-
-    
-    $uid = $payParam['user_id'];
-    
-    $stmt = $connection->prepare("SELECT * FROM `increase_day` WHERE `id` = ?");
-    $stmt->bind_param("i", $planid);
-    $stmt->execute();
-    $res = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-    if(!is_array($res)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
-    $price = $payParam['price'];
-    $volume = $res['volume'];
-
-    $acctxt = '';
-    
-    $stmt = $connection->prepare("SELECT * FROM server_config WHERE id=?");
-    $stmt->bind_param("i", $server_id);
-    $stmt->execute();
-    $server_info = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-    if(!is_array($server_info)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
-    $serverType = $server_info['type'];
-    
-    unset($markup[count($markup)-1]);
-
-    if($serverType == "marzban"){
-        $response = kzmPanelCall($server_id,$remark,fn()=>editMarzbanConfig($server_id, ['remark'=>$remark, 'plus_day'=>$volume]));
-    }else{
-        if($inbound_id > 0) $response = kzmPanelCall($server_id,$remark,fn()=>editClientTraffic($server_id, $inbound_id, $uuid, 0, $volume));
-        else $response = kzmPanelCall($server_id,$remark,fn()=>editInboundTraffic($server_id, $uuid, 0, $volume));
-    }
-    
-    if($response->success){
-        $stmt = $connection->prepare("UPDATE `orders_list` SET `expire_date` = `expire_date` + ?, `notif` = 0 WHERE `uuid` = ?");
-        $newVolume = $volume * 86400;
-        $stmt->bind_param("is", $newVolume, $uuid);
-        $stmt->execute();
-        $stmt->close();
-        
-        $stmt = $connection->prepare("INSERT INTO `increase_order` VALUES (NULL, ?, ?, ?, ?, ?, ?);");
-        $newVolume = $volume * 86400;
-        $stmt->bind_param("iiisii", $uid, $server_id, $inbound_id, $remark, $price, $time);
-        $stmt->execute();
-        $stmt->close();
-        $markup[] = [['text' => '✅', 'callback_data' => "dontsendanymore"]];
-        $keys = json_encode(['inline_keyboard'=>array_values($markup)],488);
-
-        sendMessage("✅$volume روز به مدت زمان سرویس شما اضافه شد",null,null,$uid);
-    ownerSaleReport($uid,$price,"افزایش مدت","کارت‌به‌کارت",$remark,null,$volume);
-    }else {
-        alert("مشکل فنی در ارتباط با سرور. لطفا سلامت سرور را بررسی کنید",true);
-        exit;
-    }
+    kzmApproveDay($match);
 }
 if(preg_match('/^payIncraseDayWithWallet(.+)$/D', $data,$match)){
     $payParam=kzmPaymentClaim($match[1], 'wallet', '/^INCREASE_DAY_[0-9]+_[0-9]+$/D');
@@ -10257,71 +10956,7 @@ if(preg_match('/payIncreaseWithCartToCart(.*)/',$userInfo['step'],$match) and $t
     }
 }
 if(preg_match('/^approveIncreaseVolume(.+)$/D',$data,$match) && receiptOperator()){
-    $payParam=kzmPaymentClaim($match[1], 'card', '/^INCREASE_VOLUME_[0-9]+_[0-9]+$/D');
-    $payType=$payParam['type'];
-
-
-
-    preg_match('/^INCREASE_VOLUME_(\d+)_(\d+)/',$payType, $increaseInfo);
-    $orderId = $increaseInfo[1];
-    
-    $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id` = ?");
-    $stmt->bind_param("i", $orderId);
-    $stmt->execute();
-    $orderInfo = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-    if ((string)($orderInfo["userid"]??"") !== $GLOBALS["kzmActivePayment"]["uid"]) kzmStop("سفارش متعلق به این کاربر نیست.");
-    if(!is_array($orderInfo)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
-    
-    $server_id = $orderInfo['server_id'];
-    $inbound_id = $orderInfo['inbound_id'];
-    $remark = $orderInfo['remark'];
-    $uuid = $orderInfo['uuid']??"0";
-    $planid = $increaseInfo[2];
-
-    $uid = $payParam['user_id'];
-    $stmt = $connection->prepare("SELECT * FROM `increase_plan` WHERE `id` = ?");
-    $stmt->bind_param("i",$planid);
-    $stmt->execute();
-    $res = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-    if(!is_array($res)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
-    $price = $payParam['price'];
-    $volume = $res['volume'];
-
-    $acctxt = '';
-    
-    $stmt = $connection->prepare("SELECT * FROM server_config WHERE id=?");
-    $stmt->bind_param("i", $server_id);
-    $stmt->execute();
-    $server_info = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-    if(!is_array($server_info)) kzmStop("اطلاعات سفارش یا سرور یافت نشد.");
-    $serverType = $server_info['type'];
-
-    if($serverType == "marzban"){
-        $response = kzmPanelCall($server_id,$remark,fn()=>editMarzbanConfig($server_id, ['remark'=>$remark, 'plus_volume'=>$volume]));
-    }else{
-        if($inbound_id > 0) $response = kzmPanelCall($server_id,$remark,fn()=>editClientTraffic($server_id, $inbound_id, $uuid, $volume, 0));
-        else $response = kzmPanelCall($server_id,$remark,fn()=>editInboundTraffic($server_id, $uuid, $volume, 0));
-    }
-    
-    if($response->success){
-        $stmt = $connection->prepare("UPDATE `orders_list` SET `notif` = 0 WHERE `uuid` = ?");
-        $stmt->bind_param("s", $uuid);
-        $stmt->execute();
-        $stmt->close();
-        unset($markup[count($markup)-1]);
-        $markup[] = [['text' => '✅', 'callback_data' => "dontsendanymore"]];
-        $keys = json_encode(['inline_keyboard'=>array_values($markup)],488);
-
-        sendMessage("✅$volume گیگ به حجم سرویس شما اضافه شد",null,null,$uid);
-    $s=kzmSql("INSERT INTO increase_order VALUES (NULL,?,?,?,?,?,?)","iiisii",$uid,$server_id,$inbound_id,$remark,$price,$time);$s->close();
-        ownerSaleReport($uid,$price,"افزایش حجم","کارت‌به‌کارت",$remark,$volume);
-    }else {
-        alert("مشکل فنی در ارتباط با سرور. لطفا سلامت سرور را بررسی کنید",true);
-        exit;
-    }
+    kzmApproveVolume($match);
 }
 if(preg_match('/decIncreaseVolume(.*)/',$data,$match) && receiptOperator()){
     kzmReceiptReject($match[1]);
