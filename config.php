@@ -9,19 +9,119 @@ if($connection->connect_error){
 }
 $connection->set_charset("utf8mb4");
 
+// KZM: one color policy for every inline and reply keyboard.
+// Telegram supports danger (red), success (green), primary (blue).
+function kzmButtonLabel($value){
+    $label = str_replace(["ي", "ى", "ك", "\u{200C}", "\u{200D}", "\u{FE0F}"], ["ی", "ی", "ک", " ", " ", ""], (string)$value);
+    return trim(preg_replace('/\s+/u', ' ', $label) ?? $label);
+}
+
+function kzmButtonHasLabel($label, $keys, $buttonValues){
+    foreach ($keys as $key) {
+        if (isset($buttonValues[$key]) && is_scalar($buttonValues[$key]) &&
+            $label !== '' && $label === kzmButtonLabel($buttonValues[$key])) return true;
+    }
+    return false;
+}
+
+function kzmButtonStyle($button, $buttonValues = []){
+    $label = kzmButtonLabel($button['text'] ?? '');
+    $callback = (string)($button['callback_data'] ?? '');
+    $url = (string)($button['url'] ?? '');
+
+    // These are table cells and informational buttons, not actions.
+    // Do not color a price or a service name as if it were a purchase.
+    if ($callback === 'wizwizch') return null;
+    if ($callback === 'dontsendanymore') {
+        if (strpos($label, '❌') !== false ||
+            kzmButtonHasLabel($label, ['decline', 'declined', 'cancel'], $buttonValues)) return 'danger';
+        if (strpos($label, '✅') !== false ||
+            kzmButtonHasLabel($label, ['approve', 'approved'], $buttonValues)) return 'success';
+        return null;
+    }
+
+    // Navigation has priority over the destination: a "back" button may
+    // use exactly the same callback_data as a green category or account.
+    if (in_array($callback, ['mainMenu', 'managePanel'], true) ||
+        kzmButtonHasLabel($label, ['back_button', 'back_to_main', 'cancel', 'decline', 'declined', 'delete_config', 'disable_config', 'decrease_wallet', 'ban_user'], $buttonValues) ||
+        preg_match('/^(?:[^\p{L}\p{N}]*)(?:بازگشت|برگشت|برگرد|بازگرد|انصراف|لغو|حذف|رد رسید|مدیریت ربات|منوی? (?:اصلی|قبل(?:ی)?))/u', $label) ||
+        preg_match('/^(?:yesDelete|delete|del(?:Admin|Discount|UserConfig|MainButton|TicketCat)|remove|wizwiz(?:category|plan)?delete|decline|dec(?:Payment|RenewAcc|IncreaseDay|IncreaseVolume)|agencyDecline|cancel|backTo|noDont|banUser|closeTicket|decreaseUserWallet)/i', $callback)) {
+        return 'danger';
+    }
+    // Page arrows are navigation within a list rather than back/exit.
+    if (preg_match('/^[◀▶⬅➡«»‹›←→]+$/u', $label)) return 'primary';
+    if ($label === '🔙' || $label === '❌') return 'danger';
+
+    // Purchases, personal account selection, receipts, and wallet top-ups.
+    // Exact callbacks work even for arbitrary service names (e.g. Diamond).
+    if (in_array($callback, [
+    'buySubscription', 'mySubscriptions', 'agentOneBuy',
+    'agentMuchBuy', 'agentConfigsList', 'increaseMyWallet',
+    'increaseUserWallet', 'unbanUser'
+], true) ||
+        preg_match('/^(?:buy|select(?:Server|Category|Plan|CustomPlan|CustomePlan)[0-9]|selectPlanDayIncrease|freeTrial|orderDetails[0-9]|increaseWalletWithCartToCart|pay|sendReceipt|havePaied|approve|accept|accCustom|agencyApprove|renewAccount|sConfigRenew|increaseAVolume|increaseADay|increaseVolumePlan|haveJoined|yesSend2All|addNew|save)/i', $callback) ||
+        kzmButtonHasLabel($label, [
+            'buy_subscriptions', 'my_subscriptions', 'agent_one_buy', 'sharj',
+            'cart_to_cart', 'pay_with_wallet', 'now_payment_gateway', 'zarinpal_gateway',
+            'nextpay_gateway', 'weswap_gateway', 'tron_gateway', 'approve', 'approved',
+            'renew_config', 'increase_config_volume', 'increase_config_days', 'enable_config'
+        ], $buttonValues) ||
+        ($url !== '' && (strpos($url, 'pay/?') !== false || strpos($url, 'changeto.technology/quick?') !== false)) ||
+        preg_match('/^(?:[^\p{L}\p{N}]*)(?:ارسال(?: تصویر| عکس)? رسید|فرستادن رسید|ارسال فیش|شارژ کیف پول|خرید اکانت جدید|اکانت های من|اکانتهای من|پرداخت کردم|ت[اأ]یید رسید)/u', $label)) {
+        return 'success';
+    }
+
+    // All remaining actions (support, guidance, settings, discounts) are blue.
+    return 'primary';
+}
+
+function kzmStyleReplyMarkup($originalMarkup){
+    global $buttonValues;
+    $markup = is_string($originalMarkup) ? json_decode($originalMarkup, true) : $originalMarkup;
+    if (!is_array($markup)) return $originalMarkup;
+    foreach (['inline_keyboard', 'keyboard'] as $keyboardType) {
+        if (!isset($markup[$keyboardType]) || !is_array($markup[$keyboardType])) continue;
+        $rows = [];
+        foreach ($markup[$keyboardType] as $row) {
+            // Empty rows are produced by several optional menus; omit them.
+            if (!is_array($row) || !$row) continue;
+            $styledRow = [];
+            foreach ($row as $button) {
+                if (is_array($button) && isset($button['text'])) {
+                    $style = kzmButtonStyle($button, $buttonValues ?? []);
+                    if ($style === null) unset($button['style']);
+                    else $button['style'] = $style;
+                }
+                $styledRow[] = $button;
+            }
+            $rows[] = $styledRow;
+        }
+        $markup[$keyboardType] = $rows;
+    }
+    $encoded = json_encode($markup, JSON_UNESCAPED_UNICODE);
+    return $encoded === false ? $originalMarkup : $encoded;
+}
+
 function bot($method, $datas = []){
     global $botToken;
+    if (isset($datas['reply_markup'])) {
+        $datas['reply_markup'] = kzmStyleReplyMarkup($datas['reply_markup']);
+    }
     $url = "https://api.telegram.org/bot" . $botToken . "/" . $method;
     $ch = curl_init(); 
     curl_setopt($ch, CURLOPT_URL, $url);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true); 
     curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($datas));
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 20);
     $res = curl_exec($ch);
-    if (curl_error($ch)) {
-        var_dump(curl_error($ch));
-    } else {
-        return json_decode($res);
+    $errno = curl_errno($ch);
+    curl_close($ch);
+    $result = is_string($res) ? json_decode($res) : null;
+    if (!is_object($result) || !($result->ok ?? false)) {
+        error_log('Telegram API failure: ' . $method . ' code=' . ($result->error_code ?? $errno));
     }
+    return $result ?? (object)['ok'=>false];
 }
 function sendMessage($txt, $key = null, $parse ="MarkDown", $ci= null, $msg = null){
     global $from_id;
@@ -156,34 +256,38 @@ function ip_in_range($ip, $range){
     return (($ip_decimal & $netmask_decimal) == ($range_decimal & $netmask_decimal));
 }
 
+if(defined('KZM_WEBHOOK_ENTRY') && KZM_WEBHOOK_ENTRY) check();
 $time = time();
 $update = json_decode(file_get_contents("php://input"));
+$text = $data = $caption = $reply_text = "";
+$from_id = 0; $markup = []; $fileid = $filetype = null;
 if(isset($update->message)){
     $from_id = $update->message->from->id;
-    $text = $update->message->text;
+    $text = ($update->message->text ?? "");
     $first_name = htmlspecialchars($update->message->from->first_name);
-    $caption = $update->message->caption;
+    $caption = ($update->message->caption ?? "");
     $chat_id = $update->message->chat->id;
-    $last_name = htmlspecialchars($update->message->from->last_name);
+    $chat_type = $update->message->chat->type;
+    $last_name = htmlspecialchars($update->message->from->last_name ?? "");
     $username = $update->message->from->username?? " ندارد ";
     $message_id = $update->message->message_id;
-    $forward_from_name = $update->message->reply_to_message->forward_sender_name;
-    $forward_from_id = $update->message->reply_to_message->forward_from->id;
-    $reply_text = $update->message->reply_to_message->text;
+    $forward_from_name = $update->message->reply_to_message->forward_origin->sender_user_name ?? $update->message->reply_to_message->forward_sender_name ?? null;
+    $forward_from_id = $update->message->reply_to_message->forward_origin->sender_user->id ?? $update->message->reply_to_message->forward_from->id ?? null;
+    $reply_text = ($update->message->reply_to_message->text ?? "");
 }
 if(isset($update->callback_query)){
     $callbackId = $update->callback_query->id;
     $data = $update->callback_query->data;
-    $text = $update->callback_query->message->text;
+    $text = $update->callback_query->message->text ?? "";
     $message_id = $update->callback_query->message->message_id;
     $chat_id = $update->callback_query->message->chat->id;
     $chat_type = $update->callback_query->message->chat->type;
-    $username = htmlspecialchars($update->callback_query->from->username)?? " ندارد ";
+    $username = htmlspecialchars($update->callback_query->from->username ?? " ندارد ");
     $from_id = $update->callback_query->from->id;
     $first_name = htmlspecialchars($update->callback_query->from->first_name);
-    $markup = json_decode(json_encode($update->callback_query->message->reply_markup->inline_keyboard),true);
+    $markup = json_decode(json_encode($update->callback_query->message->reply_markup->inline_keyboard ?? []),true);
 }
-if($from_id < 0) exit();
+if($from_id <= 0) exit();
 $stmt = $connection->prepare("SELECT * FROM `users` WHERE `userid`=?");
 $stmt->bind_param("i", $from_id);
 $stmt->execute();
@@ -191,46 +295,51 @@ $uinfo = $stmt->get_result();
 $userInfo = $uinfo->fetch_assoc();
 $stmt->close();
  
-$stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'PAYMENT_KEYS'");
-$stmt->execute();
-$paymentKeys = $stmt->get_result()->fetch_assoc()['value'];
-if(!is_null($paymentKeys)) $paymentKeys = json_decode($paymentKeys,true);
-else $paymentKeys = array();
-$stmt->close();
-
-$stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'BOT_STATES'");
-$stmt->execute();
-$botState = $stmt->get_result()->fetch_assoc()['value'];
-if(!is_null($botState)) $botState = json_decode($botState,true);
-else $botState = array();
-$stmt->close();
-
-$channelLock = $botState['lockChannel'];
-$joniedState= bot('getChatMember', ['chat_id' => $channelLock,'user_id' => $from_id])->result->status;
-
-if ($update->message->document->file_id) {
-    $filetype = 'document';
-    $fileid = $update->message->document->file_id;
-} elseif ($update->message->audio->file_id) {
-    $filetype = 'music';
-    $fileid = $update->message->audio->file_id;
-} elseif ($update->message->photo[0]->file_id) {
-    $filetype = 'photo';
-    $fileid = $update->message->photo->file_id;
-    if (isset($update->message->photo[2]->file_id)) {
-        $fileid = $update->message->photo[2]->file_id;
-    } elseif ($fileid = $update->message->photo[1]->file_id) {
-        $fileid = $update->message->photo[1]->file_id;
-    } else {
-        $fileid = $update->message->photo[1]->file_id;
-    }
-} elseif ($update->message->voice->file_id) {
-    $filetype = 'voice';
-    $voiceid = $update->message->voice->file_id;
-} elseif ($update->message->video->file_id) {
-    $filetype = 'video';
-    $fileid = $update->message->video->file_id;
+// Read both request-level settings with one indexed lookup.
+$paymentKeys=[]; $botState=[]; $kzmRewardSchemaReady=false;
+$stmt=$connection->prepare("SELECT type,value FROM setting WHERE type IN ('PAYMENT_KEYS','BOT_STATES','KZM_REWARD_SCHEMA_V1')");
+$stmt->execute(); $settingsResult=$stmt->get_result();
+while($settingRow=$settingsResult->fetch_assoc()){
+    if($settingRow['type']==='KZM_REWARD_SCHEMA_V1'){if((string)$settingRow['value']==='1')$kzmRewardSchemaReady=true;continue;}
+    $decoded=json_decode($settingRow['value'],true);
+    if(!is_array($decoded)) continue;
+    if($settingRow['type']==='PAYMENT_KEYS') $paymentKeys=$decoded;
+    elseif($settingRow['type']==='BOT_STATES') $botState=$decoded;
 }
+$stmt->close();
+
+// KZM: configured owner and database administrators have equal management rights.
+// Receipt-only support is a separate role; never replace the configured owner ID.
+function kzmIsManager(){
+    global $from_id, $admin, $userInfo;
+    if (empty($from_id) || (int)$from_id <= 0) return false;
+    return (string)$from_id === (string)$admin ||
+        in_array($userInfo['isAdmin'] ?? null, [true, 1, '1'], true);
+}
+
+$channelLock=trim((string)($botState['lockChannel']??''));
+$joniedState='member';
+if ($channelLock!=='' && $channelLock!=='0' && $channelLock!=='off' && !kzmIsManager() && (string)$from_id!==(string)($botState['receiptSupportId']??$admin)) {
+    $membershipKey='kzm_member_'.hash('sha256',$botToken.'|'.$channelLock.'|'.$from_id);
+    $forceCheck=strpos((string)$data,'haveJoined')===0;
+    $cached=false;
+    if(!$forceCheck && function_exists('apcu_fetch')) $cached=apcu_fetch($membershipKey);
+    if($cached==='member') $joniedState='member';
+    else {
+        $member=bot('getChatMember',['chat_id'=>$channelLock,'user_id'=>$from_id]);
+        $status=$member->result->status??null;
+        $allowed=in_array($status,['member','administrator','creator'],true) || ($status==='restricted'&&!empty($member->result->is_member));
+        $joniedState=$allowed?'member':'left';
+        if($allowed && function_exists('apcu_store')) apcu_store($membershipKey,'member',60);
+    }
+}
+
+$media = $update->message ?? null;
+foreach (['document'=>'document','audio'=>'music','voice'=>'voice','video'=>'video'] as $field=>$kind) {
+    if (isset($media->$field->file_id)) { $filetype=$kind; $fileid=$media->$field->file_id; break; }
+}
+if (!empty($media->photo)) { $photo=end($media->photo); $filetype='photo'; $fileid=$photo->file_id; }
+if ($filetype === 'voice') $voiceid=$fileid;
 
 $cancelKey=json_encode(['keyboard'=>[
     [['text'=>$buttonValues['cancel']]]
@@ -255,32 +364,51 @@ function getMainKeys(){
                 ['text'=>$buttonValues['request_agency'],'callback_data'=>"requestAgency"]
                 ]:
                 []),
-            (($botState['sellState'] == "on" || $from_id == $admin || $userInfo['isAdmin'] == true)?
+            (($botState['sellState'] == "on" || kzmIsManager())?
                 [['text'=>$buttonValues['my_subscriptions'],'callback_data'=>'mySubscriptions'],['text'=>$buttonValues['buy_subscriptions'],'callback_data'=>"buySubscription"]]
                 :
                 [['text'=>$buttonValues['my_subscriptions'],'callback_data'=>'mySubscriptions']]
                     )
             ]);
     }
-    $mainKeys = array_merge($mainKeys,[
-        (
-            ($botState['testAccount'] == "on")?[['text'=>$buttonValues['test_account'],'callback_data'=>"getTestAccount"]]:
-                []
-            ),
-        [['text'=>$buttonValues['sharj'],'callback_data'=>"increaseMyWallet"]],
-        [['text'=>$buttonValues['invite_friends'],'callback_data'=>"inviteFriends"],['text'=>$buttonValues['my_info'],'callback_data'=>"myInfo"]],
-        (($botState['sharedExistence'] == "on" && $botState['individualExistence'] == "on")?
-        [['text'=>$buttonValues['shared_existence'],'callback_data'=>"availableServers"],['text'=>$buttonValues['individual_existence'],'callback_data'=>"availableServers2"]]:[]),
-        (($botState['sharedExistence'] == "on" && $botState['individualExistence'] != "on")?
-            [['text'=>$buttonValues['shared_existence'],'callback_data'=>"availableServers"]]:[]),
-        (($botState['sharedExistence'] != "on" && $botState['individualExistence'] == "on")?
-            [['text'=>$buttonValues['individual_existence'],'callback_data'=>"availableServers2"]]:[]
-        ),
-        [['text'=>$buttonValues['application_links'],'callback_data'=>"reciveApplications"],['text'=>$buttonValues['my_tickets'],'callback_data'=>"supportSection"]],
-        (($botState['searchState']=="on" || $from_id == $admin || $userInfo['isAdmin'] == true)?
-            [['text'=>$buttonValues['search_config'],'callback_data'=>"showUUIDLeft"]]
-            :[]),
-    ]);
+$mainKeys = array_merge($mainKeys, [
+    [
+        ['text'=>$buttonValues['sharj'],'callback_data'=>"increaseMyWallet"]
+    ],
+    ((int)($userInfo['is_agent']??0)!==1 || kzmIsManager() ||
+        (function_exists('kzmRAgentClubEnabled') && kzmRAgentClubEnabled())) ? [
+        ['text'=>'🎁 باشگاه مشتریان و رتبه‌بندی','callback_data'=>'kzmRClub']
+    ] : [],
+    [
+        ['text'=>$buttonValues['my_info'],'callback_data'=>"myInfo"]
+    ],
+    array_merge(
+        [
+            ['text'=>$buttonValues['application_links'],'callback_data'=>"reciveApplications"]
+        ],
+        ($botState['testAccount'] == "on") ?
+        [
+            ['text'=>$buttonValues['test_account'],'callback_data'=>"getTestAccount"]
+        ] : []
+    ),
+    (($botState['sharedExistence'] == "on" && $botState['individualExistence'] == "on") ?
+        [
+            ['text'=>$buttonValues['shared_existence'],'callback_data'=>"availableServers"],
+            ['text'=>$buttonValues['individual_existence'],'callback_data'=>"availableServers2"]
+        ] : []),
+    (($botState['sharedExistence'] == "on" && $botState['individualExistence'] != "on") ?
+        [
+            ['text'=>$buttonValues['shared_existence'],'callback_data'=>"availableServers"]
+        ] : []),
+    (($botState['sharedExistence'] != "on" && $botState['individualExistence'] == "on") ?
+        [
+            ['text'=>$buttonValues['individual_existence'],'callback_data'=>"availableServers2"]
+        ] : []),
+    [
+        ['text'=>$buttonValues['invite_friends'],'callback_data'=>"inviteFriends"],
+        ['text'=>$buttonValues['my_tickets'],'callback_data'=>"supportSection"]
+    ],
+]);
     $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` LIKE '%MAIN_BUTTONS%'");
     $stmt->execute();
     $buttons = $stmt->get_result();
@@ -298,8 +426,8 @@ function getMainKeys(){
         }
     }
     array_push($mainKeys,$temp);
-    if($from_id == $admin || $userInfo['isAdmin'] == true) array_push($mainKeys,[['text'=>"مدیریت ربات ⚙️",'callback_data'=>"managePanel"]]);
-    return json_encode(['inline_keyboard'=>$mainKeys]); 
+    if(kzmIsManager()) array_push($mainKeys,[['text'=>"مدیریت ربات ⚙️",'callback_data'=>"managePanel"]]);
+    return kzmStyleReplyMarkup(['inline_keyboard'=>$mainKeys]);
 }
 function getAgentKeys(){
     global $buttonValues, $mainValues, $from_id, $userInfo, $connection;
@@ -320,12 +448,15 @@ function getAgentKeys(){
 }
 function getAdminKeys(){
     global $buttonValues, $mainValues, $from_id, $admin;
+    if (!kzmIsManager()) return getMainKeys();
     
-    return json_encode(['inline_keyboard'=>[
+    return json_encode(['inline_keyboard'=>array_values(array_filter([
         [['text'=>$buttonValues['bot_reports'],'callback_data'=>"botReports"],['text'=>$buttonValues['message_to_user'],'callback_data'=>"messageToSpeceficUser"]],
         [['text'=>$buttonValues['user_reports'],'callback_data'=>"userReports"]],
-        ($from_id == $admin?[['text'=>$buttonValues['admins_list'],'callback_data'=>"adminsList"]]:[]),
-        [['text'=>$buttonValues['increase_wallet'],'callback_data'=>"increaseUserWallet"],['text'=>$buttonValues['decrease_wallet'],'callback_data'=>"decreaseUserWallet"]],
+        [['text'=>'🎁 مدیریت همکاری و پاداش','callback_data'=>'kzmRAdmin']],
+        (kzmIsManager()?[['text'=>$buttonValues['admins_list'],'callback_data'=>"adminsList"],['text'=>'مدیریت پشتیبان رسید','callback_data'=>'receiptSupportSettings']]:[]),
+        (kzmIsManager() ? [['text'=>$buttonValues['increase_wallet'],'callback_data'=>'increaseUserWallet'],['text'=>$buttonValues['decrease_wallet'],'callback_data'=>'decreaseUserWallet']] : []),
+        (kzmIsManager() ? [['text'=>'⚠️ پرداخت‌های نیازمند بررسی','callback_data'=>'kzmPaymentReviews']] : []),
         [['text'=>$buttonValues['create_account'],'callback_data'=>"createMultipleAccounts"],
         ['text'=>$buttonValues['gift_volume_day'],'callback_data'=>"giftVolumeAndDay"]],
         [['text'=>$buttonValues['ban_user'],'callback_data'=>"banUser"],['text'=>$buttonValues['unban_user'],'callback_data'=>"unbanUser"]],
@@ -334,7 +465,7 @@ function getAdminKeys(){
         [['text'=>$buttonValues['categories_settings'],'callback_data'=>"categoriesSetting"]],
         [['text'=>$buttonValues['plan_settings'],'callback_data'=>"backplan"]],
         [['text'=>$buttonValues['discount_settings'],'callback_data'=>"discount_codes"],['text'=>$buttonValues['main_button_settings'],'callback_data'=>"mainMenuButtons"]],
-        [['text'=>$buttonValues['gateways_settings'],'callback_data'=>"gateWays_Channels"],['text'=>$buttonValues['bot_settings'],'callback_data'=>'botSettings']],
+        (kzmIsManager() ? [['text'=>$buttonValues['gateways_settings'],'callback_data'=>'gateWays_Channels'],['text'=>$buttonValues['bot_settings'],'callback_data'=>'botSettings']] : [['text'=>$buttonValues['bot_settings'],'callback_data'=>'botSettings']]),
         [['text'=>$buttonValues['tickets_list'],'callback_data'=>"ticketsList"],['text'=>$buttonValues['message_to_all'],'callback_data'=>"message2All"]],
         [['text'=>$buttonValues['forward_to_all'],'callback_data'=>"forwardToAll"]],
         [
@@ -342,7 +473,7 @@ function getAdminKeys(){
             ['text'=>'درخواست های رد شده','callback_data'=>"rejectedAgentList"]
             ],
         [['text'=>$buttonValues['back_to_main'],'callback_data'=>"mainMenu"]],
-    ]]);
+    ]))]);
     
 }
 
@@ -445,7 +576,7 @@ function getAgentDetails($userId){
 function checkSpam(){
     global $connection, $from_id, $userInfo, $admin;
     
-    if($userInfo != null && $from_id != $admin){
+    if($userInfo != null && !kzmIsManager()){
         $spamInfo = json_decode($userInfo['spam_info'],true)??array();
         $spamDate = $spamInfo['date'];
         if(isset($spamInfo['banned'])){
@@ -523,13 +654,13 @@ function getAgentDiscounts($agentId){
     
     $discounts = json_decode($agentInfo['discount_percent'],true);
 
-    $normal = $discounts['normal'];
+    $normal = function_exists('kzmRSettings') ? kzmRBase($agentInfo,kzmRSettings()) : max(25,(int)($discounts['normal']??0));
     $keys[] = [['text'=>" ",'callback_data'=>"wizwizch"],
     ['text'=>$normal . "%",'callback_data'=>"editAgentDiscountNormal" . $agentId . "_0"],
     ['text'=>"عمومی",'callback_data'=>"wizwizch"]];            
     
     if($botState['agencyPlanDiscount']=="on"){
-        foreach($discounts['plans'] as $planId=>$discount){
+        foreach(($discounts['plans']??[]) as $planId=>$discount){
             $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `id` = ?");
             $stmt->bind_param('i', $planId);
             $stmt->execute();
@@ -547,7 +678,7 @@ function getAgentDiscounts($agentId){
             ['text'=>$info['title'] . " " . $catInfo['title'],'callback_data'=>"wizwizch"]];            
         }
     }else{
-        foreach($discounts['servers'] as $serverId=>$discount){
+        foreach(($discounts['servers']??[]) as $serverId=>$discount){
             $stmt = $connection->prepare("SELECT * FROM `server_info` WHERE `id` = ?");
             $stmt->bind_param('i', $serverId);
             $stmt->execute();
@@ -2030,7 +2161,7 @@ function RandomString($count = 9, $type = "all") {
     $randstring = null;
     for ($i = 0; $i < $count; $i++) {
         $randstring .= $characters[
-            rand(0, strlen($characters)-1)
+            random_int(0, strlen($characters)-1)
         ];
     }
     return $randstring;
@@ -2230,8 +2361,8 @@ function deleteClient($server_id, $inbound_id, $uuid, $delete = 0){
                 CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
                 CURLOPT_CUSTOMREQUEST => 'POST',
                 CURLOPT_POSTFIELDS => $dataArr,
-                CURLOPT_SSL_VERIFYHOST => false,
-                CURLOPT_SSL_VERIFYPEER => false,
+                CURLOPT_SSL_VERIFYHOST => 2,
+                CURLOPT_SSL_VERIFYPEER => true,
                 CURLOPT_HEADER => false,
                 CURLOPT_HTTPHEADER => array(
                     'User-Agent:  Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:108.0) Gecko/20100101 Firefox/108.0',
@@ -2823,8 +2954,8 @@ function changeClientState($server_id, $inbound_id, $uuid){
             CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
             CURLOPT_CUSTOMREQUEST => 'POST',
             CURLOPT_POSTFIELDS => $dataArr,
-            CURLOPT_SSL_VERIFYHOST => false,
-            CURLOPT_SSL_VERIFYPEER => false,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_HEADER => false,
             CURLOPT_HTTPHEADER => array(
                 'User-Agent:  Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:108.0) Gecko/20100101 Firefox/108.0',
@@ -2970,8 +3101,8 @@ function renewClientUuid($server_id, $inbound_id, $uuid){
             CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
             CURLOPT_CUSTOMREQUEST => 'POST',
             CURLOPT_POSTFIELDS => $dataArr,
-            CURLOPT_SSL_VERIFYHOST => false,
-            CURLOPT_SSL_VERIFYPEER => false,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_HEADER => false,
             CURLOPT_HTTPHEADER => array(
                 'User-Agent:  Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:108.0) Gecko/20100101 Firefox/108.0',
@@ -3123,8 +3254,8 @@ function editClientRemark($server_id, $inbound_id, $uuid, $newRemark){
             CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
             CURLOPT_CUSTOMREQUEST => 'POST',
             CURLOPT_POSTFIELDS => $dataArr,
-            CURLOPT_SSL_VERIFYHOST => false,
-            CURLOPT_SSL_VERIFYPEER => false,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_HEADER => false,
             CURLOPT_HTTPHEADER => array(
                 'User-Agent:  Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:108.0) Gecko/20100101 Firefox/108.0',
@@ -3293,8 +3424,8 @@ function editClientTraffic($server_id, $inbound_id, $uuid, $volume, $days, $edit
             CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
             CURLOPT_CUSTOMREQUEST => 'POST',
             CURLOPT_POSTFIELDS => $dataArr,
-            CURLOPT_SSL_VERIFYHOST => false,
-            CURLOPT_SSL_VERIFYPEER => false,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_HEADER => false,
             CURLOPT_HTTPHEADER => array(
                 'User-Agent:  Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:108.0) Gecko/20100101 Firefox/108.0',
@@ -3728,8 +3859,8 @@ function addInboundAccount($server_id, $client_id, $inbound_id, $expiryTime, $re
             CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
             CURLOPT_CUSTOMREQUEST => 'POST',
             CURLOPT_POSTFIELDS => $dataArr,
-            CURLOPT_SSL_VERIFYHOST => false,
-            CURLOPT_SSL_VERIFYPEER => false,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_HEADER => false,
             CURLOPT_HTTPHEADER => array(
                 'User-Agent:  Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:108.0) Gecko/20100101 Firefox/108.0',
@@ -3752,8 +3883,8 @@ function addInboundAccount($server_id, $client_id, $inbound_id, $expiryTime, $re
             CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
             CURLOPT_CUSTOMREQUEST => 'POST',
             CURLOPT_POSTFIELDS => $dataArr,
-            CURLOPT_SSL_VERIFYHOST => false,
-            CURLOPT_SSL_VERIFYPEER => false,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_HEADER => false,
             CURLOPT_HTTPHEADER => array(
                 'User-Agent:  Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:108.0) Gecko/20100101 Firefox/108.0',
@@ -4488,8 +4619,8 @@ function updateConfig($server_id, $inboundId, $protocol, $netType = 'tcp', $secu
         CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
         CURLOPT_CUSTOMREQUEST => 'POST',
         CURLOPT_POSTFIELDS => $dataArr,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_SSL_VERIFYPEER => false,
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_SSL_VERIFYPEER => true,
         CURLOPT_HEADER => false,
         CURLOPT_HTTPHEADER => array(
             'User-Agent:  Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:108.0) Gecko/20100101 Firefox/108.0',
@@ -4969,8 +5100,8 @@ function editInbound($server_id, $uniqid, $uuid, $protocol, $netType = 'tcp', $s
         CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
         CURLOPT_CUSTOMREQUEST => 'POST',
         CURLOPT_POSTFIELDS => $dataArr,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_SSL_VERIFYPEER => false,
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_SSL_VERIFYPEER => true,
         CURLOPT_HEADER => false,
         CURLOPT_HTTPHEADER => array(
             'User-Agent:  Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:108.0) Gecko/20100101 Firefox/108.0',
@@ -4986,61 +5117,67 @@ function editInbound($server_id, $uniqid, $uuid, $protocol, $netType = 'tcp', $s
     curl_close($curl);
     return $response = json_decode($response);
 }
-function getMarzbanToken($server_id){
-    $cacheDir = __DIR__ . "/cache";
-    if(!is_dir($cacheDir)) {
-        mkdir($cacheDir, 0755, true); // اگر فولدر cache وجود نداشت می‌سازیم
+function kzmMarzbanUrl($url) {
+    $url=rtrim((string)$url,'/');
+    $parts=parse_url($url);
+    if(!is_array($parts) || strtolower($parts['scheme']??'')!=='https' || empty($parts['host']) || isset($parts['user']) || isset($parts['pass'])) {
+        throw new RuntimeException('Marzban requires a valid HTTPS panel URL');
     }
-
-    $cacheFile = $cacheDir . "/token_$server_id.json";
-
-    // بررسی توکن کش شده
-    if(file_exists($cacheFile)){
-        $cached = json_decode(file_get_contents($cacheFile));
-        if(isset($cached->access_token) && time() < $cached->expires_at){
-            return $cached;
-        }
-    }
-
-    // اگر توکن معتبر نبود، لاگین جدید
-    global $connection;
-    $stmt = $connection->prepare("SELECT * FROM server_config WHERE id = ?");
-    $stmt->bind_param('i', $server_id);
-    $stmt->execute();
-    $server_info = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-
-    $loginUrl = $server_info['panel_url'] . '/api/admin/token';
-    $postFields = [
-        'username' => $server_info['username'],
-        'password' => $server_info['password']
-    ];
-
-    $curl = curl_init();
-    curl_setopt_array($curl, [
-        CURLOPT_URL => $loginUrl,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_POST => true,
-        CURLOPT_POSTFIELDS => http_build_query($postFields),
-        CURLOPT_HTTPHEADER => ['Content-Type: application/x-www-form-urlencoded', 'Accept: application/json'],
-        CURLOPT_CONNECTTIMEOUT => 3,
-        CURLOPT_TIMEOUT => 3,
-        CURLOPT_FOLLOWLOCATION => true
+    return $url;
+}
+function kzmMarzbanResponse($curl) {
+    curl_setopt_array($curl,[
+        CURLOPT_SSL_VERIFYHOST=>2, CURLOPT_SSL_VERIFYPEER=>true,
+        CURLOPT_CONNECTTIMEOUT=>5, CURLOPT_TIMEOUT=>15,
+        CURLOPT_FOLLOWLOCATION=>false
     ]);
-
-    $response = curl_exec($curl);
-    if(curl_error($curl)){
-        return (object) ['success'=>false, 'detail'=>curl_error($curl)];
-    }
+    $raw=curl_exec($curl);
+    $status=(int)curl_getinfo($curl,CURLINFO_HTTP_CODE);
+    $error=curl_errno($curl);
     curl_close($curl);
-
-    $json = json_decode($response);
-    if(isset($json->access_token)){
-        $json->expires_at = time() + 3600; // اعتبار توکن 1 ساعت
-        file_put_contents($cacheFile, json_encode($json)); // ذخیره در cache
+    if($error || $raw===false || $status<200 || $status>=300) {
+        error_log('Marzban request failed: HTTP '.$status.' cURL '.$error);
+        $json=is_string($raw)?json_decode($raw):null;
+        $detail=$json->detail??'Panel request failed';
+        return (object)['detail'=>$detail,'success'=>false];
     }
-
-    return $json;
+    $json=json_decode($raw);
+    return is_object($json)||is_array($json)?$json:(object)['detail'=>'Invalid panel response','success'=>false];
+}
+function kzmMarzbanSubscription($url) {
+    $path=parse_url((string)$url,PHP_URL_PATH);
+    if(!is_string($path)) return null;
+    $i=strpos($path,'/sub/');
+    return $i!==false&&strlen($path)>$i+5?substr($path,$i):null;
+}
+function getMarzbanToken($server_id){
+    global $connection,$botToken;
+    $stmt=$connection->prepare("SELECT * FROM server_config WHERE id=?");
+    $stmt->bind_param('i',$server_id); $stmt->execute();
+    $server=$stmt->get_result()->fetch_assoc(); $stmt->close();
+    if(!$server) return (object)['detail'=>'Server not found','success'=>false];
+    try {$panel=kzmMarzbanUrl($server['panel_url']);} catch(Throwable $e){return (object)['detail'=>$e->getMessage(),'success'=>false];}
+    // Avoid publicly accessible token files in the website directory.
+    $key=hash('sha256',$botToken.'|'.$panel.'|'.$server['username'].'|'.$server['password']);
+    $cacheDir=rtrim(sys_get_temp_dir(),DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR.'kzm_'.hash('sha256',$botToken);
+    if(!is_dir($cacheDir)) @mkdir($cacheDir,0700,true);
+    $private=is_dir($cacheDir)&&!is_link($cacheDir)&&((fileperms($cacheDir)&0777)===0700);
+    $cacheFile=$cacheDir.DIRECTORY_SEPARATOR.$key.'.json';
+    if($private && is_file($cacheFile)&&!is_link($cacheFile)){
+        $cached=json_decode((string)@file_get_contents($cacheFile));
+        if(!empty($cached->access_token)&&($cached->expires_at??0)>time()) return $cached;
+    }
+    $curl=curl_init($panel.'/api/admin/token');
+    curl_setopt_array($curl,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_POST=>true,
+        CURLOPT_POSTFIELDS=>http_build_query(['username'=>$server['username'],'password'=>$server['password']]),
+        CURLOPT_HTTPHEADER=>['Content-Type: application/x-www-form-urlencoded','Accept: application/json']]);
+    $json=kzmMarzbanResponse($curl);
+    if(!empty($json->access_token)){
+        $json->expires_at=time()+300;
+        if($private){$tmp=tempnam($cacheDir,'token_');if($tmp!==false){chmod($tmp,0600);file_put_contents($tmp,json_encode($json),LOCK_EX);rename($tmp,$cacheFile);}}
+        return $json;
+    }
+    return (object)['detail'=>'Marzban login failed','success'=>false];
 }
 
 function getMarzbanJson($server_id, $token = null){
@@ -5052,11 +5189,11 @@ function getMarzbanJson($server_id, $token = null){
     $server_info = $stmt->get_result()->fetch_assoc();
     $stmt->close();
 
-    $panel_url = $server_info['panel_url'];
+    $panel_url = kzmMarzbanUrl($server_info['panel_url']);
 
     // استفاده از توکن کش
     if($token == null) $token = getMarzbanToken($server_id);
-    if(isset($token->detail)) return (object) ['success'=>false,'msg'=>$token->detail];
+    if(empty($token->access_token)) return (object) ['success'=>false,'msg'=>$token->detail];
 
     $panel_url .= '/api/users';
     $curl = curl_init();
@@ -5070,54 +5207,18 @@ function getMarzbanJson($server_id, $token = null){
         ]
     ]);
 
-    $response = json_decode(curl_exec($curl));
-    curl_close($curl);
+    $response = kzmMarzbanResponse($curl);
 
     return $response;
 }
 
-function getMarzbanUserInfo($server_id, $remark){
-    global $connection;
-
-    $stmt = $connection->prepare("SELECT * FROM server_config WHERE id=?");
-    $stmt->bind_param("i", $server_id);
-    $stmt->execute();
-    $server_info = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-
-    $panel_url = $server_info['panel_url'];
-
-    // گرفتن توکن یکبار برای استفاده در کل حلقه
-    $token = getMarzbanToken($server_id);
-    if(isset($token->detail)) {
-        return (object) ['success'=>false,'msg'=>$token->detail];
-    }
-
-    $configInfo = array();
-    $curl = curl_init();
-    for($i = 0; $i <= 10; $i++){
-        // ارسال توکن به getMarzbanUser
-        $info = getMarzbanUser($server_id, $remark, $token);
-        if(!$info) continue;
-
-        $subLink = "/sub/" . (explode("/sub/", $info->subscription_url)[1]);
-        $info->subscription_url = $subLink;
-
-        curl_setopt($curl, CURLOPT_URL, $panel_url . $info->subscription_url);
-        curl_setopt($curl, CURLOPT_CONNECTTIMEOUT, 3);
-        curl_setopt($curl, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($curl, CURLOPT_TIMEOUT, 3); 
-        $response = curl_exec($curl);
-
-        if($response && !curl_error($curl)){
-            $configInfo = $info;
-            break;
-        }
-        if($i == 10) $configInfo = $info;
-    }
-    curl_close($curl);
-
-    return (object) $configInfo;
+function getMarzbanUserInfo($server_id,$remark,$token=null){
+    // One authenticated GET; do not download the subscription up to 11 times.
+    $info=getMarzbanUser($server_id,$remark,$token);
+    if(!is_object($info)||isset($info->detail)) return $info;
+    $path=kzmMarzbanSubscription($info->subscription_url??'');
+    if($path!==null) $info->subscription_url=$path;
+    return $info;
 }
 
 function getMarzbanUser($server_id, $remark, $token = null){
@@ -5129,15 +5230,15 @@ function getMarzbanUser($server_id, $remark, $token = null){
     $server_info = $stmt->get_result()->fetch_assoc();
     $stmt->close();
 
-    $panel_url = $server_info['panel_url'];
+    $panel_url = kzmMarzbanUrl($server_info['panel_url']);
 
     // گرفتن توکن یکبار اگر پاس داده نشده
     if($token === null) {
         $token = getMarzbanToken($server_id);
     }
 
-    if(isset($token->detail)) {
-        return (object) ['success'=>false, 'msg'=>$token->detail];
+    if(empty($token->access_token)) {
+        return (object) ['success'=>false, 'msg'=>$token->detail??'Marzban login failed'];
     }
 
     $panel_url .= '/api/user/' . urlencode($remark);
@@ -5151,8 +5252,7 @@ function getMarzbanUser($server_id, $remark, $token = null){
         'Authorization: Bearer ' . $token->access_token
     ));
 
-    $response = json_decode(curl_exec($curl));
-    curl_close($curl);
+    $response = kzmMarzbanResponse($curl);
 
     return $response;
 }
@@ -5166,15 +5266,15 @@ function getMarzbanHosts($server_id, $token = null){
     $server_info = $stmt->get_result()->fetch_assoc();
     $stmt->close();
 
-    $panel_url = $server_info['panel_url'];
+    $panel_url = kzmMarzbanUrl($server_info['panel_url']);
 
     // گرفتن توکن فقط یکبار در صورت پاس داده نشدن
     if($token === null) {
         $token = getMarzbanToken($server_id);
     }
 
-    if(isset($token->detail)) {
-        return (object) ['success'=>false, 'msg'=>$token->detail];
+    if(empty($token->access_token)) {
+        return (object) ['success'=>false, 'msg'=>$token->detail??'Marzban login failed'];
     }
 
     $panel_url .= '/api/core/config';
@@ -5188,8 +5288,7 @@ function getMarzbanHosts($server_id, $token = null){
         'Authorization: Bearer ' . $token->access_token
     ));
 
-    $response = json_decode(curl_exec($curl));
-    curl_close($curl);
+    $response = kzmMarzbanResponse($curl);
 
     return $response;
 }
@@ -5204,7 +5303,7 @@ function addMarzbanUser($server_id, $remark, $volume, $days, $plan_id, $token = 
     $server_info = $stmt->get_result()->fetch_assoc();
     $stmt->close();
 
-    $panel_url = $server_info['panel_url'];
+    $panel_url = kzmMarzbanUrl($server_info['panel_url']);
 
     // گرفتن اطلاعات پلن
     $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `id` = ?");
@@ -5218,10 +5317,14 @@ function addMarzbanUser($server_id, $remark, $volume, $days, $plan_id, $token = 
         $token = getMarzbanToken($server_id);
     }
 
-    if(isset($token->detail)){
-        return (object) ['success'=>false, 'msg'=>$token->detail];
+    if(empty($token->access_token)){
+        return (object) ['success'=>false, 'msg'=>$token->detail??'Marzban login failed'];
     }
-
+    
+	if (isset($planInfo['proxies']['vmess']) && is_array($planInfo['proxies']['vmess']) && empty($planInfo['proxies']['vmess'])) {
+    $planInfo['proxies']['vmess'] = new stdClass();
+}
+	
     $postFields = array(
         "inbounds"   => $planInfo['inbounds'],
         "proxies"    => $planInfo['proxies'],
@@ -5241,8 +5344,7 @@ function addMarzbanUser($server_id, $remark, $volume, $days, $plan_id, $token = 
     ));
     curl_setopt($curl, CURLOPT_POSTFIELDS, json_encode($postFields));
 
-    $response = json_decode(curl_exec($curl));
-    curl_close($curl);
+    $response = kzmMarzbanResponse($curl);
 
     if(isset($response->detail) || !isset($response->links)){
         $detail = $response->detail ?? "Unknown error";
@@ -5250,13 +5352,13 @@ function addMarzbanUser($server_id, $remark, $volume, $days, $plan_id, $token = 
     }
 
     // گرفتن اطلاعات کامل کاربر با همان توکن
-    $userInfo = getMarzbanUserInfo($server_id, $remark, $token);
-
-    return (object) [
-        'success'   => true,
-        'sub_link'  => $userInfo->subscription_url ?? null,
-        'vray_links'=> $response->links
-    ];
+    $subLink=kzmMarzbanSubscription($response->subscription_url??'');
+    if($subLink===null){
+        $userInfo=getMarzbanUserInfo($server_id,$remark,$token);
+        $subLink=kzmMarzbanSubscription($userInfo->subscription_url??'');
+    }
+    if($subLink===null) return (object)['success'=>false,'msg'=>'User creation result requires review: subscription unavailable'];
+    return (object)['success'=>true,'sub_link'=>$subLink,'vray_links'=>$response->links];
 }
 
 function editMarzbanConfig($server_id, $info, $token = null){
@@ -5269,14 +5371,14 @@ function editMarzbanConfig($server_id, $info, $token = null){
     $server_info = $stmt->get_result()->fetch_assoc();
     $stmt->close();
 
-    $panel_url = rtrim($server_info['panel_url'], '/');
+    $panel_url = kzmMarzbanUrl($server_info['panel_url']);
 
     // گرفتن توکن در صورت نبودن
     if($token === null) {
         $token = getMarzbanToken($server_id);
     }
-    if(isset($token->detail)){
-        return (object) ['success'=>false, 'msg'=>$token->detail];
+    if(empty($token->access_token)){
+        return (object) ['success'=>false, 'msg'=>$token->detail??'Marzban login failed'];
     }
 
     // remark
@@ -5287,7 +5389,7 @@ function editMarzbanConfig($server_id, $info, $token = null){
 
     // گرفتن اطلاعات کاربر
     $configInfo = getMarzbanUser($server_id, $remark, $token);
-    if(!$configInfo || isset($configInfo->detail)){
+    if(!is_object($configInfo) || isset($configInfo->detail) || !isset($configInfo->username)){
         $detail = $configInfo->detail ?? "User not found";
         return (object) ['success'=>false, 'msg'=> is_object($detail) ? implode("-", (array)$detail) : $detail];
     }
@@ -5316,17 +5418,16 @@ function editMarzbanConfig($server_id, $info, $token = null){
             'Content-Type: application/json'
         ));
 
-        $enableResp = json_decode(curl_exec($curl));
-        curl_close($curl);
+        $enableResp = kzmMarzbanResponse($curl);
 
-        if(isset($enableResp->detail)){
-            $detail = $enableResp->detail;
+        if(!is_object($enableResp) || isset($enableResp->detail) || !isset($enableResp->username)){
+            $detail = $enableResp->detail ?? 'Invalid enable response';
             return (object) ['success'=>false, 'msg' => "Enable failed: " . (is_object($detail) ? implode("-", (array) $detail) : $detail)];
         }
 
         // دوباره اطلاعات کاربر رو بگیر که مقادیر دقیق باشه
         $configInfo = getMarzbanUser($server_id, $remark, $token);
-        if(!$configInfo || isset($configInfo->detail)){
+        if(!is_object($configInfo) || isset($configInfo->detail) || !isset($configInfo->username)){
             $detail = $configInfo->detail ?? "User not found after enable";
             return (object) ['success'=>false, 'msg'=> is_object($detail) ? implode("-", (array)$detail) : $detail];
         }
@@ -5377,11 +5478,10 @@ function editMarzbanConfig($server_id, $info, $token = null){
         'Content-Type: application/json'
     ));
 
-    $response = json_decode(curl_exec($curl));
-    curl_close($curl);
+    $response = kzmMarzbanResponse($curl);
 
-    if(isset($response->detail)){
-        $detail = $response->detail;
+    if(!is_object($response) || isset($response->detail) || !isset($response->username)){
+        $detail = $response->detail ?? 'Invalid edit response';
         return (object) ['success'=>false, 'msg' => is_object($detail) ? implode("-", (array) $detail) : $detail];
     }
 
@@ -5399,14 +5499,14 @@ function resetMarzbanTraffic($server_id, $remark, $token = null){
     $server_info = $stmt->get_result()->fetch_assoc();
     $stmt->close();
 
-    $panel_url = $server_info['panel_url'];
+    $panel_url = kzmMarzbanUrl($server_info['panel_url']);
 
     // گرفتن توکن در صورت نبودن
     if($token === null) {
         $token = getMarzbanToken($server_id);
     }
-    if(isset($token->detail)){
-        return (object) ['success'=>false, 'msg'=>$token->detail];
+    if(empty($token->access_token)){
+        return (object) ['success'=>false, 'msg'=>$token->detail??'Marzban login failed'];
     }
 
     $panel_url .= '/api/user/' . urlencode($remark) . '/reset';
@@ -5420,8 +5520,7 @@ function resetMarzbanTraffic($server_id, $remark, $token = null){
         'Authorization: Bearer ' . $token->access_token
     ));
 
-    $response = json_decode(curl_exec($curl));
-    curl_close($curl);
+    $response = kzmMarzbanResponse($curl);
 
     if(isset($response->detail)){
         $detail = $response->detail;
@@ -5441,14 +5540,14 @@ function renewMarzbanUUID($server_id, $remark, $token = null){
     $server_info = $stmt->get_result()->fetch_assoc();
     $stmt->close();
 
-    $panel_url = $server_info['panel_url'];
+    $panel_url = kzmMarzbanUrl($server_info['panel_url']);
 
     // گرفتن توکن در صورت نبودن
     if($token === null) {
         $token = getMarzbanToken($server_id);
     }
-    if(isset($token->detail)){
-        return (object) ['success'=>false, 'msg'=>$token->detail];
+    if(empty($token->access_token)){
+        return (object) ['success'=>false, 'msg'=>$token->detail??'Marzban login failed'];
     }
 
     $panel_url .= '/api/user/' . urlencode($remark) . '/revoke_sub';
@@ -5462,8 +5561,7 @@ function renewMarzbanUUID($server_id, $remark, $token = null){
         'Authorization: Bearer ' . $token->access_token
     ));
 
-    $response = json_decode(curl_exec($curl));
-    curl_close($curl);
+    $response = kzmMarzbanResponse($curl);
 
     if(isset($response->detail)){
         $detail = $response->detail;
@@ -5484,14 +5582,14 @@ function deleteMarzban($server_id, $remark, $token = null){
     $server_info = $stmt->get_result()->fetch_assoc();
     $stmt->close();
 
-    $panel_url = $server_info['panel_url'];
+    $panel_url = kzmMarzbanUrl($server_info['panel_url']);
 
     // گرفتن توکن در صورت نبودن
     if($token === null) {
         $token = getMarzbanToken($server_id);
     }
-    if(isset($token->detail)){
-        return (object) ['success'=>false, 'msg'=>$token->detail];
+    if(empty($token->access_token)){
+        return (object) ['success'=>false, 'msg'=>$token->detail??'Marzban login failed'];
     }
 
     $panel_url .= '/api/user/' . urlencode($remark);
@@ -5505,8 +5603,7 @@ function deleteMarzban($server_id, $remark, $token = null){
         'Authorization: Bearer ' . $token->access_token
     ));
 
-    $response = json_decode(curl_exec($curl));
-    curl_close($curl);
+    $response = kzmMarzbanResponse($curl);
 
     if(isset($response->detail)){
         $detail = $response->detail;
@@ -5526,14 +5623,14 @@ function changeMarzbanState($server_id, $remark, $token = null){
     $server_info = $stmt->get_result()->fetch_assoc();
     $stmt->close();
 
-    $panel_url = $server_info['panel_url'];
+    $panel_url = kzmMarzbanUrl($server_info['panel_url']);
 
     // گرفتن توکن در صورت نبودن
     if($token === null) {
         $token = getMarzbanToken($server_id);
     }
-    if(isset($token->detail)){
-        return (object) ['success'=>false, 'msg'=>$token->detail];
+    if(empty($token->access_token)){
+        return (object) ['success'=>false, 'msg'=>$token->detail??'Marzban login failed'];
     }
 
     // گرفتن اطلاعات کاربر
@@ -5566,8 +5663,7 @@ function changeMarzbanState($server_id, $remark, $token = null){
     ));
     curl_setopt($curl, CURLOPT_POSTFIELDS, json_encode($postFields));
 
-    $response = json_decode(curl_exec($curl));
-    curl_close($curl);
+    $response = kzmMarzbanResponse($curl);
 
     if(isset($response->detail)){
         $detail = $response->detail;
@@ -5646,8 +5742,8 @@ function getJson($server_id){
             'X-Requested-With:  XMLHttpRequest',
             'Cookie: ' . array_keys($cookies)[0] . "=" . $cookies[array_keys($cookies)[0]]
         ),
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_SSL_VERIFYPEER => false,
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_SSL_VERIFYPEER => true,
     ));
     
     $response = curl_exec($curl);
@@ -5711,8 +5807,8 @@ function getNewCert($server_id){
         CURLOPT_FOLLOWLOCATION => true,
         CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
         CURLOPT_CUSTOMREQUEST => 'POST',
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_SSL_VERIFYPEER => false,
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_SSL_VERIFYPEER => true,
         CURLOPT_HEADER => false,
         CURLOPT_HTTPHEADER => array(
             'User-Agent:  Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:108.0) Gecko/20100101 Firefox/108.0',
@@ -6352,8 +6448,8 @@ sendMessage(curl_error($curl));
         CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
         CURLOPT_CUSTOMREQUEST => 'POST',
         CURLOPT_POSTFIELDS => $dataArr,
-        CURLOPT_SSL_VERIFYHOST => false,
-        CURLOPT_SSL_VERIFYPEER => false, 
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_SSL_VERIFYPEER => true, 
         CURLOPT_HEADER => false,
         CURLOPT_HTTPHEADER => array(
             'User-Agent:  Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:108.0) Gecko/20100101 Firefox/108.0',
