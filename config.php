@@ -1,7 +1,7 @@
 <?php
-include_once "settings/values.php";
-include_once 'settings/jdf.php';
-include_once 'baseInfo.php';
+include_once __DIR__."/settings/values.php";
+include_once __DIR__.'/settings/jdf.php';
+include_once __DIR__.'/baseInfo.php';
 
 $connection = new mysqli('localhost',$dbUserName,$dbPassword,$dbName);
 if($connection->connect_error){
@@ -29,6 +29,7 @@ function kzmButtonStyle($button, $buttonValues = []){
     $callback = (string)($button['callback_data'] ?? '');
     $url = (string)($button['url'] ?? '');
 
+    if (preg_match('/^(?:admSvc|rnSvc)/D',$callback) && in_array($button['style']??null,['success','danger','primary'],true)) return $button['style'];
     // These are table cells and informational buttons, not actions.
     // Do not color a price or a service name as if it were a purchase.
     if ($callback === 'wizwizch') return null;
@@ -59,7 +60,7 @@ function kzmButtonStyle($button, $buttonValues = []){
     'agentMuchBuy', 'agentConfigsList', 'increaseMyWallet',
     'increaseUserWallet', 'unbanUser'
 ], true) ||
-        preg_match('/^(?:buy|select(?:Server|Category|Plan|CustomPlan|CustomePlan)[0-9]|selectPlanDayIncrease|freeTrial|orderDetails[0-9]|increaseWalletWithCartToCart|pay|sendReceipt|havePaied|approve|accept|accCustom|agencyApprove|renewAccount|sConfigRenew|increaseAVolume|increaseADay|increaseVolumePlan|haveJoined|yesSend2All|addNew|save)/i', $callback) ||
+        preg_match('/^(?:rnSvc(?:Cat|Plan)|admSvc(?:Renew|Cat|Plan|Volume|Day)|buy|select(?:Server|Category|Plan|CustomPlan|CustomePlan)[0-9]|selectPlanDayIncrease|freeTrial|orderDetails[0-9]|increaseWalletWithCartToCart|pay|sendReceipt|havePaied|approve|accept|accCustom|agencyApprove|renewAccount|sConfigRenew|increaseAVolume|increaseADay|increaseVolumePlan|haveJoined|yesSend2All|addNew|save)/i', $callback) ||
         kzmButtonHasLabel($label, [
             'buy_subscriptions', 'my_subscriptions', 'agent_one_buy', 'sharj',
             'cart_to_cart', 'pay_with_wallet', 'now_payment_gateway', 'zarinpal_gateway',
@@ -102,7 +103,7 @@ function kzmStyleReplyMarkup($originalMarkup){
     return $encoded === false ? $originalMarkup : $encoded;
 }
 
-function bot($method, $datas = []){
+function bot($method, $datas = [], $broadcastTimeoutMs = null){
     global $botToken;
     if (isset($datas['reply_markup'])) {
         $datas['reply_markup'] = kzmStyleReplyMarkup($datas['reply_markup']);
@@ -112,12 +113,31 @@ function bot($method, $datas = []){
     curl_setopt($ch, CURLOPT_URL, $url);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true); 
     curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($datas));
-    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 20);
+    if ($broadcastTimeoutMs !== null) {
+        // Only the broadcast worker uses the shorter, deadline-aware timeout.
+        $timeoutMs = max(1, min(8000, (int)$broadcastTimeoutMs));
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT_MS, min(2000, $timeoutMs));
+        curl_setopt($ch, CURLOPT_TIMEOUT_MS, $timeoutMs);
+        curl_setopt($ch, CURLOPT_NOSIGNAL, true);
+    } else {
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 20);
+    }
     $res = curl_exec($ch);
     $errno = curl_errno($ch);
+    $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
     curl_close($ch);
     $result = is_string($res) ? json_decode($res) : null;
+    if ($broadcastTimeoutMs !== null) {
+        // Distinguish an explicit Telegram refusal from an ambiguous network failure.
+        $valid = is_object($result) && isset($result->ok) && is_bool($result->ok);
+        if (!$valid) $result = (object)['ok'=>false];
+        $result->kzm_broadcast = (object)[
+            'valid_response'=>$valid && $errno === 0,
+            'curl_errno'=>$errno,
+            'http_code'=>$httpCode
+        ];
+    }
     if (!is_object($result) || !($result->ok ?? false)) {
         error_log('Telegram API failure: ' . $method . ' code=' . ($result->error_code ?? $errno));
     }
@@ -202,6 +222,7 @@ function getFileUrl($fileid){
 }
 function alert($txt, $type = false, $callid = null){
     global $callbackId;
+    if (!empty($GLOBALS['kzmAutoContext'])) return (object)['ok'=>true];
     $callid = $callid??$callbackId;
     return bot('answercallbackquery', [
         'callback_query_id' => $callid,
@@ -256,7 +277,11 @@ function ip_in_range($ip, $range){
     return (($ip_decimal & $netmask_decimal) == ($range_decimal & $netmask_decimal));
 }
 
-if(defined('KZM_WEBHOOK_ENTRY') && KZM_WEBHOOK_ENTRY) check();
+// The broadcast cron needs only DB/settings includes and API helpers, not
+// a webhook update, user session, or channel-membership request.
+if (defined('KZM_BROADCAST_CRON') && KZM_BROADCAST_CRON === true) return;
+
+if(defined('KZM_WEBHOOK_ENTRY') && KZM_WEBHOOK_ENTRY && !defined('KZM_AUTO_CRON')) check();
 $time = time();
 $update = json_decode(file_get_contents("php://input"));
 $text = $data = $caption = $reply_text = "";
@@ -287,9 +312,14 @@ if(isset($update->callback_query)){
     $first_name = htmlspecialchars($update->callback_query->from->first_name);
     $markup = json_decode(json_encode($update->callback_query->message->reply_markup->inline_keyboard ?? []),true);
 }
+// The cron mode is internal only; HTTP request parameters cannot select it.
+if (defined('KZM_AUTO_CRON')) {
+    $from_id=(int)$admin; $chat_id=$from_id; $chat_type='private';
+    $message_id=0; $callbackId=null; $update=null; $data=$text='';
+}
 if($from_id <= 0) exit();
 $stmt = $connection->prepare("SELECT * FROM `users` WHERE `userid`=?");
-$stmt->bind_param("i", $from_id);
+$stmt->bind_param("s", $from_id);
 $stmt->execute();
 $uinfo = $stmt->get_result();
 $userInfo = $uinfo->fetch_assoc();
@@ -297,10 +327,11 @@ $stmt->close();
  
 // Read both request-level settings with one indexed lookup.
 $paymentKeys=[]; $botState=[]; $kzmRewardSchemaReady=false;
-$stmt=$connection->prepare("SELECT type,value FROM setting WHERE type IN ('PAYMENT_KEYS','BOT_STATES','KZM_REWARD_SCHEMA_V1')");
+if(!defined('KZM_REWARD_CONFIG_V2')) define('KZM_REWARD_CONFIG_V2',true);
+$stmt=$connection->prepare("SELECT type,value FROM setting WHERE type IN ('PAYMENT_KEYS','BOT_STATES','KZM_REWARD_SCHEMA_V2')");
 $stmt->execute(); $settingsResult=$stmt->get_result();
 while($settingRow=$settingsResult->fetch_assoc()){
-    if($settingRow['type']==='KZM_REWARD_SCHEMA_V1'){if((string)$settingRow['value']==='1')$kzmRewardSchemaReady=true;continue;}
+    if($settingRow['type']==='KZM_REWARD_SCHEMA_V2'){if((string)$settingRow['value']==='1')$kzmRewardSchemaReady=true;continue;}
     $decoded=json_decode($settingRow['value'],true);
     if(!is_array($decoded)) continue;
     if($settingRow['type']==='PAYMENT_KEYS') $paymentKeys=$decoded;
@@ -377,7 +408,7 @@ $mainKeys = array_merge($mainKeys, [
     ],
     ((int)($userInfo['is_agent']??0)!==1 || kzmIsManager() ||
         (function_exists('kzmRAgentClubEnabled') && kzmRAgentClubEnabled())) ? [
-        ['text'=>'🎁 باشگاه مشتریان و رتبه‌بندی','callback_data'=>'kzmRClub']
+        ['text'=>'🎁 باشگاه مشتریان | تخفیف من','callback_data'=>'kzmRClub']
     ] : [],
     [
         ['text'=>$buttonValues['my_info'],'callback_data'=>"myInfo"]
@@ -433,10 +464,10 @@ function getAgentKeys(){
     global $buttonValues, $mainValues, $from_id, $userInfo, $connection;
     $agencyDate = jdate("Y-m-d H:i:s",$userInfo['agent_date']);
     $joinedDate = jdate("Y-m-d H:i:s",$userInfo['date']);
-    $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `userid` = ? AND `agent_bought` = 1");
-    $stmt->bind_param("i", $from_id);
+    $stmt = $connection->prepare("SELECT COUNT(*) AS total FROM `orders_list` WHERE `userid` = ? AND `agent_bought` = 1");
+    $stmt->bind_param("s", $from_id);
     $stmt->execute();
-    $boughtAccounts = $stmt->get_result()->num_rows;
+    $boughtAccounts = (int)$stmt->get_result()->fetch_assoc()['total'];
     $stmt->close();
     
     return json_encode(['inline_keyboard'=>[
@@ -594,7 +625,7 @@ function checkSpam(){
         $spamInfo = json_encode($spamInfo);
         
         $stmt = $connection->prepare("UPDATE `users` SET `spam_info` = ? WHERE `userid` = ?");
-        $stmt->bind_param("si", $spamInfo, $from_id);
+        $stmt->bind_param("ss", $spamInfo, $from_id);
         $stmt->execute();
         $stmt->close();
     }else return null;
@@ -1213,14 +1244,14 @@ function getBotSettingKeys(){
             ['text'=>"ارسال گزارش درآمد", 'callback_data'=>'wizwizch']
             ],
         [
-            ['text'=>$botState['cartToCartAutoAcceptState']=="on"?$buttonValues['on']:$buttonValues['off'],'callback_data'=>"changeBotcartToCartAutoAcceptState"],
+            ['text'=>($botState['cartToCartAutoAcceptState']??'off')==="on"?$buttonValues['on']:$buttonValues['off'],'callback_data'=>"changeBotcartToCartAutoAcceptState"],
             ['text'=>"تأیید خودکار کارت به کارت",'callback_data'=>"wizwizch"]
         ],
-        ($botState['cartToCartAutoAcceptState']=="on"?[
-            ['text'=>($botState['cartToCartAutoAcceptType'] == "0"?"نماینده":($botState['cartToCartAutoAcceptType'] == "1"?"کاربر":"همه")),'callback_data'=>"changeBotcartToCartAutoAcceptType"],
+        (($botState['cartToCartAutoAcceptState']??'off')==="on"?[
+            ['text'=>(($botState['cartToCartAutoAcceptType']??'2') == "0"?"نماینده":(($botState['cartToCartAutoAcceptType']??'2') == "1"?"کاربر":"همه")),'callback_data'=>"changeBotcartToCartAutoAcceptType"],
             ['text'=>"نوع تأیید",'callback_data'=>"wizwizch"]
         ]:[]),
-        ($botState['cartToCartAutoAcceptState']=="on"?[
+        (($botState['cartToCartAutoAcceptState']??'off')==="on"?[
             ['text'=>($botState['cartToCartAutoAcceptTime']??"10") . " دقیقه",'callback_data'=>"editcartToCartAutoAcceptTime"],
             ['text'=>"زمان تأیید خودکار ",'callback_data'=>"wizwizch"]
         ]:[]),
@@ -1230,61 +1261,51 @@ function getBotSettingKeys(){
 }
 function getBotReportKeys(){
     global $connection, $mainValues, $buttonValues;
-    $stmt = $connection->prepare("SELECT * FROM `users`");
+    $stmt = $connection->prepare("SELECT COUNT(*) AS total FROM `users`");
     $stmt->execute();
-    $allUsers = $stmt->get_result()->num_rows;
+    $allUsers = (int)$stmt->get_result()->fetch_assoc()['total'];
     $stmt->close();
 
-    $stmt = $connection->prepare("SELECT * FROM `orders_list`");
+    $stmt = $connection->prepare("SELECT COUNT(*) AS total FROM `orders_list`");
     $stmt->execute();
-    $allOrders = $stmt->get_result()->num_rows;
+    $allOrders = (int)$stmt->get_result()->fetch_assoc()['total'];
     $stmt->close();
     
-    $stmt = $connection->prepare("SELECT * FROM `server_config`");
+    $stmt = $connection->prepare("SELECT COUNT(*) AS total FROM `server_config`");
     $stmt->execute();
-    $allServers = $stmt->get_result()->num_rows;
+    $allServers = (int)$stmt->get_result()->fetch_assoc()['total'];
     $stmt->close();
     
-    $stmt = $connection->prepare("SELECT * FROM `server_categories`");
+    $stmt = $connection->prepare("SELECT COUNT(*) AS total FROM `server_categories`");
     $stmt->execute();
-    $allCategories = $stmt->get_result()->num_rows;
+    $allCategories = (int)$stmt->get_result()->fetch_assoc()['total'];
     $stmt->close();
     
-    $stmt = $connection->prepare("SELECT * FROM `server_plans`");
+    $stmt = $connection->prepare("SELECT COUNT(*) AS total FROM `server_plans`");
     $stmt->execute();
-    $allPlans = $stmt->get_result()->num_rows;
+    $allPlans = (int)$stmt->get_result()->fetch_assoc()['total'];
     $stmt->close();
-    
-    $stmt = $connection->prepare("SELECT SUM(price) as total FROM `pays` WHERE `state` = 'paid' OR `state` = 'approved'");
-    $stmt->execute();
-    $totalRewards = number_format($stmt->get_result()->fetch_assoc()['total']) . " تومان";
-    $stmt->close();
-    
     
     $persian = explode("-",jdate("Y-n-1", time()));
     $gregorian = jalali_to_gregorian($persian[0], $persian[1], $persian[2]);
-    $date =  $gregorian[0] . "-" . $gregorian[1] . "-" . $gregorian[2];
-    $dayTime = strtotime($date);
-    $stmt = $connection->prepare("SELECT SUM(price) as total FROM `pays` WHERE `request_date` > ? AND (`state` = 'paid' OR `state` = 'approved')");
-    $stmt->bind_param("i", $dayTime);
-    $stmt->execute();
-    $monthReward = number_format($stmt->get_result()->fetch_assoc()['total']) . " تومان";
-    $stmt->close();
-    
-    $dayTime = strtotime("-" . (date("w")+1) . " days");
-    $stmt = $connection->prepare("SELECT SUM(price) as total FROM `pays` WHERE `request_date` > ?  AND (`state` = 'paid' OR `state` = 'approved')");
-    $stmt->bind_param("i", $dayTime);
-    $stmt->execute();
-    $weekReward = number_format($stmt->get_result()->fetch_assoc()['total']) . " تومان";
-    $stmt->close();
-    
+    $date = $gregorian[0] . "-" . $gregorian[1] . "-" . $gregorian[2];
+    $monthTime = strtotime($date);
+    $weekTime = strtotime("-" . (date("w")+1) . " days");
     $dayTime = strtotime("today");
-    $stmt = $connection->prepare("SELECT SUM(price) as total FROM `pays` WHERE `request_date` > ? AND (`state` = 'paid' OR `state` = 'approved')");
-    $stmt->bind_param("i", $dayTime);
+    $stmt = $connection->prepare("SELECT SUM(price) AS total,
+        SUM(CASE WHEN request_date > ? THEN price END) AS month_total,
+        SUM(CASE WHEN request_date > ? THEN price END) AS week_total,
+        SUM(CASE WHEN request_date > ? THEN price END) AS day_total
+        FROM pays WHERE state IN ('paid','approved')");
+    $stmt->bind_param("iii", $monthTime, $weekTime, $dayTime);
     $stmt->execute();
-    $dayReward = number_format($stmt->get_result()->fetch_assoc()['total']) . " تومان";
+    $report = $stmt->get_result()->fetch_assoc();
     $stmt->close();
-    
+    $totalRewards = number_format($report['total'] ?? 0) . " تومان";
+    $monthReward = number_format($report['month_total'] ?? 0) . " تومان";
+    $weekReward = number_format($report['week_total'] ?? 0) . " تومان";
+    $dayReward = number_format($report['day_total'] ?? 0) . " تومان";
+
     return json_encode(['inline_keyboard'=>[
         [
             ['text'=>$allUsers,'callback_data'=>'wizwizch'],
@@ -1484,10 +1505,10 @@ function getPlanDetailsKeys($planId){
         $customPort = $pd['custom_port'];
         $customSni = $pd['custom_sni']??" ";
 
-        $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `status`=1 AND `fileid`=?");
+        $stmt = $connection->prepare("SELECT COUNT(*) AS total FROM `orders_list` WHERE `status`=1 AND `fileid`=?");
         $stmt->bind_param("i", $id);
         $stmt->execute();
-        $wizwizplanaccnumber = $stmt->get_result()->num_rows;
+        $wizwizplanaccnumber = (int)$stmt->get_result()->fetch_assoc()['total'];
         $stmt->close();
 
         $srvid= $pd['server_id'];
@@ -1523,6 +1544,49 @@ function getPlanDetailsKeys($planId){
         return json_encode(['inline_keyboard'=>$keyboard]);
     }
 }
+
+function kzmMarzbanAdminOrderView($order,$server,$offset=0) {
+    global $connection;
+    $id=(int)$order['id'];$uid=(string)$order['userid'];$remark=(string)$order['remark'];
+    $info=getMarzbanUser((int)$order['server_id'],$remark);
+    $found=is_object($info)&&($info->username??null)===$remark;
+    $e=static fn($x)=>htmlspecialchars((string)$x,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8');
+    $stmt=$connection->prepare('SELECT name,username,phone FROM users WHERE userid=? LIMIT 1');
+    $stmt->bind_param('s',$uid);$stmt->execute();$u=$stmt->get_result()->fetch_assoc()??[];$stmt->close();
+    $stmt=$connection->prepare('SELECT title,volume,days FROM server_plans WHERE id=?');
+    $fid=(int)$order['fileid'];$stmt->bind_param('i',$fid);$stmt->execute();$p=$stmt->get_result()->fetch_assoc()??[];$stmt->close();
+    $status=$found?(['active'=>'🟢 فعال','disabled'=>'🔴 غیرفعال','expired'=>'🔴 منقضی','limited'=>'🔴 حجم تمام شده','on_hold'=>'⏸ در انتظار شروع'][$info->status??'']??(string)($info->status??'نامشخص')):'⚠️ وضعیت زنده نامشخص؛ اتصال یا وجود سرویس در پنل را بررسی کنید';
+    $limit=$found?(int)($info->data_limit??0):0;$used=$found?(int)($info->used_traffic??0):0;
+    $expiry=$found?(int)($info->expire??0):(int)$order['expire_date'];
+    $expiryText=($expiry>0?jdate('Y-m-d H:i',$expiry):'بدون محدودیت زمانی').($found?'':' (ثبت‌شده در ربات)');
+    $volume=$found?($limit===0?'نامحدود':round(max(0,$limit-$used)/1073741824,2).' از '.round($limit/1073741824,2).' گیگ'):'نامشخص';
+    $msg="👤 <b>مدیریت سرویس</b>\nنام: <code>".$e($remark)."</code>\nآیدی کاربر: <code>".$e($uid)."</code>\nنام کاربر: ".$e($u['name']??'نامشخص')."\nنام کاربری: ".$e($u['username']??'نامشخص')."\nتلفن: ".$e($u['phone']??'نامشخص')."\nپلن: ".$e($p['title']??'پلن قدیمی/حذف‌شده')."\nوضعیت: ".$e($status)."\nحجم باقی‌مانده: ".$e($volume)."\nانقضا: ".$e($expiryText);
+    $links=$found&&is_array($info->links??null)?$info->links:json_decode((string)$order['link'],true);
+    if(!is_array($links))$links=[];
+    $sub=$found?(string)($info->subscription_url??''):'';
+    if($sub==='')$sub='/sub/'.(string)$order['token'];
+    if(substr($sub,0,1)==='/')$sub=rtrim($server['panel_url'],'/').$sub;
+    if($sub!==''&&($found||!empty($order['token'])))$msg.="\n\n🔗 سابسکریپشن:\n<code>".$e($sub)."</code>";
+    $links=array_values(array_filter($links,'is_string'));$offset=max(0,min((int)$offset,max(0,count($links)-1)));
+    $rows=[];$shown=0;
+    foreach(array_slice($links,$offset,3) as $link) {
+        if(strlen($msg)+strlen($e($link))>3500)break;
+        $msg.="\n\n<code>".$e($link)."</code>";$shown++;
+    }
+    $nav=[];
+    if($offset>0)$nav[]=['text'=>'◀','callback_data'=>'userOrderDetails'.$id.'_'.max(0,$offset-3)];
+    if($shown>0&&$offset+$shown<count($links))$nav[]=['text'=>'▶','callback_data'=>'userOrderDetails'.$id.'_'.($offset+$shown)];
+    if($nav)$rows[]=$nav;
+    if($found){
+        $rows[]=[['text'=>'🔄 تمدید پلن (دستی)','callback_data'=>'admSvcRenew'.$id,'style'=>'success']];
+        $rows[]=[['text'=>'📦 افزایش حجم','callback_data'=>'admSvcVolume'.$id,'style'=>'success'],['text'=>'⏳ افزایش زمان','callback_data'=>'admSvcDay'.$id,'style'=>'success']];
+        $rows[]=[['text'=>($info->status==='active'?'غیرفعال کردن':'فعال کردن'),'callback_data'=>'admSvcState'.$id,'style'=>$info->status==='active'?'danger':'success'],['text'=>'🗑 حذف سرویس','callback_data'=>'admSvcDelete'.$id,'style'=>'danger']];
+    }
+    $rows[]=[['text'=>'🔄 به‌روزرسانی اطلاعات','callback_data'=>'userOrderDetails'.$id.'_0']];
+    $rows[]=[['text'=>'جستجوی سرویس دیگر','callback_data'=>'searchUsersConfig']];
+    $rows[]=[['text'=>'بازگشت به مدیریت','callback_data'=>'managePanel','style'=>'danger']];
+    return ['msg'=>$msg,'keyboard'=>json_encode(['inline_keyboard'=>$rows],JSON_UNESCAPED_UNICODE)];
+}
 function getUserOrderDetailKeys($id, $offset = 0){
     global $connection, $botState, $mainValues, $buttonValues, $botUrl;
     $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id`=?");
@@ -1536,6 +1600,11 @@ function getUserOrderDetailKeys($id, $offset = 0){
         return null;
     }else {
         $order = $order->fetch_assoc();
+        $sid=(int)$order['server_id'];
+        $s=$connection->prepare('SELECT * FROM server_config WHERE id=?');
+        $s->bind_param('i',$sid);$s->execute();$server=$s->get_result()->fetch_assoc();$s->close();
+        if(!$server)return null;
+        if($server['type']==='marzban')return kzmMarzbanAdminOrderView($order,$server,$offset);
         $userId = $order['userid'];
         $firstName = bot('getChat',['chat_id'=>$userId])->result->first_name ?? " ";
         $fid = $order['fileid']; 
@@ -1814,7 +1883,7 @@ function getUserOrderDetailKeys($id, $offset = 0){
 function getOrderDetailKeys($from_id, $id, $offset = 0){
     global $connection, $botState, $mainValues, $buttonValues, $botUrl;
     $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `userid`=? AND `id`=?");
-    $stmt->bind_param("ii", $from_id, $id);
+    $stmt->bind_param("si", $from_id, $id);
     $stmt->execute();
     $order = $stmt->get_result();
     $stmt->close();
@@ -2198,14 +2267,16 @@ function checkStep($table){
 function setUser($value = 'none', $field = 'step'){
     global $connection, $from_id, $username, $first_name;
 
-    $stmt = $connection->prepare("SELECT * FROM `users` WHERE `userid`=?");
-    $stmt->bind_param("i", $from_id);
+    $stmt = $connection->prepare("SELECT id FROM `users` WHERE `userid`=? LIMIT 1");
+    $stmt->bind_param("s", $from_id);
     $stmt->execute();
     $uinfo = $stmt->get_result();
     $stmt->close();
 
     
-    if($uinfo->num_rows == 0){
+    if($uinfo->num_rows == 0 && function_exists('kzmReferralRegisterStart')){
+        kzmReferralRegisterStart();
+    }elseif($uinfo->num_rows == 0){
         $stmt = $connection->prepare("INSERT INTO `users` (`userid`, `name`, `username`, `refcode`, `wallet`, `date`)
                             VALUES (?,?,?, 0,0,?)");
         $time = time();
@@ -2227,7 +2298,7 @@ function setUser($value = 'none', $field = 'step'){
     elseif($field == "agent_date") $stmt = $connection->prepare("UPDATE `users` SET `agent_date` = ? WHERE `userid` = ?");
     elseif($field == "spam_info") $stmt = $connection->prepare("UPDATE `users` SET `spam_info` = ? WHERE `userid` = ?");
     
-    $stmt->bind_param("si", $value, $from_id);
+    $stmt->bind_param("ss", $value, $from_id);
     $stmt->execute();
     $stmt->close();
 }
@@ -5118,22 +5189,45 @@ function editInbound($server_id, $uniqid, $uuid, $protocol, $netType = 'tcp', $s
     return $response = json_decode($response);
 }
 function kzmMarzbanUrl($url) {
-    $url=rtrim((string)$url,'/');
+    $url=rtrim(trim((string)$url),'/');
     $parts=parse_url($url);
     if(!is_array($parts) || strtolower($parts['scheme']??'')!=='https' || empty($parts['host']) || isset($parts['user']) || isset($parts['pass'])) {
         throw new RuntimeException('Marzban requires a valid HTTPS panel URL');
     }
     return $url;
 }
-function kzmMarzbanResponse($curl) {
+function kzmMarzbanResponse($curl,$server,$token,$method='GET',$hasJson=false) {
     curl_setopt_array($curl,[
         CURLOPT_SSL_VERIFYHOST=>2, CURLOPT_SSL_VERIFYPEER=>true,
         CURLOPT_CONNECTTIMEOUT=>5, CURLOPT_TIMEOUT=>15,
         CURLOPT_FOLLOWLOCATION=>false
     ]);
+    // Refresh from the shared cache before use, even if an earlier call
+    // provided a token object. Never send an expired/rejected cached bearer.
+    $fresh=kzmSharedToken($server);
+    if($fresh===null) { curl_close($curl); return (object)['detail'=>'Marzban login failed','success'=>false]; }
+    $apply=function($state) use ($curl,$token,$hasJson) {
+        $token->access_token=$state['access_token'];
+        $token->expires_at=$state['expires_at'];
+        $headers=['Accept: application/json','Authorization: Bearer '.$token->access_token];
+        if($hasJson) $headers[]='Content-Type: application/json';
+        curl_setopt($curl,CURLOPT_HTTPHEADER,$headers);
+    };
+    $apply($fresh);
     $raw=curl_exec($curl);
     $status=(int)curl_getinfo($curl,CURLINFO_HTTP_CODE);
     $error=curl_errno($curl);
+    if(!$error && $raw!==false && $status===401) {
+        $fresh=kzmSharedToken($server,$token->access_token);
+        if($fresh!==null && $method==='GET') {
+            $apply($fresh);
+            $raw=curl_exec($curl);
+            $status=(int)curl_getinfo($curl,CURLINFO_HTTP_CODE);
+            $error=curl_errno($curl);
+            if(!$error && $raw!==false && $status===401) kzmSharedToken($server,$token->access_token,true);
+        }
+        // Do not automatically replay adds, renewals, resets or deletes.
+    }
     curl_close($curl);
     if($error || $raw===false || $status<200 || $status>=300) {
         error_log('Marzban request failed: HTTP '.$status.' cURL '.$error);
@@ -5150,34 +5244,154 @@ function kzmMarzbanSubscription($url) {
     $i=strpos($path,'/sub/');
     return $i!==false&&strlen($path)>$i+5?substr($path,$i):null;
 }
+// KZM shared Marzban token cache v2. Keep this block identical in both entrypoints.
+// The HTTP cron and Telegram webhook must run under the same PHP user and mount.
+function kzmSharedTokenExpiry($token, $response, $now) {
+    $end=$now+86400;
+    $known=false;
+    $parts=explode('.', $token);
+    if(count($parts)===3 && strlen($parts[1])<=16384) {
+        $p=strtr($parts[1], '-_', '+/');
+        $raw=base64_decode($p.str_repeat('=',(4-strlen($p)%4)%4),true);
+        $claims=$raw===false?null:json_decode($raw,true);
+        // JWT claims are only a cache lifetime hint, never proof of authentication.
+        if(is_array($claims) && isset($claims['exp']) && is_int($claims['exp'])) {
+            $end=min($end,$claims['exp']); $known=true;
+        }
+    }
+    $ttl=$response['expires_in']??null;
+    if(is_int($ttl) || (is_string($ttl) && ctype_digit($ttl))) {
+        $end=min($end,$now+min(86400,(int)$ttl)); $known=true;
+    }
+    if(!$known) $end=$now+300;
+    if($end<=$now+1) return 0;
+    return $end-min(60,max(1,(int)(($end-$now)/10)));
+}
+function kzmSharedTokenFile($path,$uid) {
+    clearstatcache(true,$path);
+    $s=@lstat($path);
+    if($s===false) return null;
+    if(($s['mode']&0177777)!==0100600 || $s['uid']!==$uid || $s['nlink']!==1)
+        throw new RuntimeException('Unsafe Marzban cache file');
+    return $s;
+}
+function kzmSharedTokenRead($path,$uid) {
+    if(kzmSharedTokenFile($path,$uid)===null) return [];
+    $raw=@file_get_contents($path,false,null,0,65536);
+    $state=is_string($raw)?json_decode($raw,true):null;
+    if(!is_array($state)) throw new RuntimeException('Invalid Marzban cache state');
+    return $state;
+}
+function kzmSharedTokenWrite($dir,$path,$uid,$state) {
+    $tmp=@tempnam($dir,'token_');
+    if($tmp===false) throw new RuntimeException('Cannot create Marzban cache');
+    try {
+        if(dirname($tmp)!==realpath($dir) || !@chmod($tmp,0600) || kzmSharedTokenFile($tmp,$uid)===null)
+            throw new RuntimeException('Unsafe Marzban cache temp file');
+        $raw=json_encode($state,JSON_THROW_ON_ERROR);
+        if(@file_put_contents($tmp,$raw)!==strlen($raw) || !@rename($tmp,$path))
+            throw new RuntimeException('Cannot save Marzban cache');
+    } finally { if(is_file($tmp)) @unlink($tmp); }
+}
+function kzmSharedTokenValid($state,$rejected=null) {
+    return isset($state['access_token'],$state['expires_at']) &&
+        is_string($state['access_token']) && preg_match('/^[!-~]{1,16384}$/D',$state['access_token']) &&
+        is_int($state['expires_at']) && $state['expires_at']>time() &&
+        ($rejected===null || !hash_equals($state['access_token'],$rejected));
+}
+function kzmSharedTokenLogin($panel,$username,$password) {
+    $curl=curl_init($panel.'/api/admin/token');
+    if($curl===false) return null;
+    curl_setopt_array($curl,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_POST=>true,
+        CURLOPT_POSTFIELDS=>http_build_query(['username'=>$username,'password'=>$password]),
+        CURLOPT_HTTPHEADER=>['Content-Type: application/x-www-form-urlencoded','Accept: application/json'],
+        CURLOPT_CONNECTTIMEOUT=>5,CURLOPT_TIMEOUT=>12,CURLOPT_SSL_VERIFYPEER=>true,
+        CURLOPT_SSL_VERIFYHOST=>2,CURLOPT_FOLLOWLOCATION=>false]);
+    $raw=curl_exec($curl); $err=curl_errno($curl);
+    $status=(int)curl_getinfo($curl,CURLINFO_HTTP_CODE); curl_close($curl);
+    if($err || $status!==200 || !is_string($raw)) return null;
+    $data=json_decode($raw,true);
+    $token=$data['access_token']??null;
+    if(!is_string($token) || !preg_match('/^[!-~]{1,16384}$/D',$token)) return null;
+    $end=kzmSharedTokenExpiry($token,$data,time());
+    if(!$end) return null;
+    return ['access_token'=>$token,'token_type'=>'bearer','expires_at'=>$end];
+}
+// rejected: exact bearer that received HTTP 401. A different cached token wins.
+// block: second 401; suppress further logins for 30 seconds, without replaying writes.
+function kzmSharedToken($server,$rejected=null,$block=false) {
+    global $botToken;
+    $lock=null;
+    try {
+        $panel=rtrim(trim((string)($server['panel_url']??'')),'/');
+        $parts=parse_url($panel);
+        if(!is_array($parts)||strtolower($parts['scheme']??'')!=='https'||empty($parts['host'])||
+            isset($parts['user'])||isset($parts['pass'])||isset($parts['query'])||isset($parts['fragment'])||
+            empty($botToken)) return null;
+        $username=(string)($server['username']??''); $password=(string)($server['password']??'');
+        $key=hash_hmac('sha256',json_encode([$panel,$username,$password],JSON_THROW_ON_ERROR),(string)$botToken);
+        // Fixed non-web directory avoids differing PHP sys_temp_dir settings.
+        $dir='/var/tmp/kzm_marzban_v2_'.hash('sha256',(string)$botToken);
+        if(!is_dir($dir)) @mkdir($dir,0700);
+        clearstatcache(true,$dir); $st=@lstat($dir);
+        if($st===false || ($st['mode']&0177777)!==0040700 || !is_readable($dir) || !is_writable($dir) ||
+           (function_exists('posix_geteuid') && $st['uid']!==posix_geteuid()))
+            throw new RuntimeException('Marzban cache directory must be shared, private and owned by PHP user');
+        $uid=$st['uid']; $path=$dir.'/'.$key.'.json'; $lockPath=$dir.'/'.$key.'.lock';
+        $state=kzmSharedTokenRead($path,$uid);
+        if(kzmSharedTokenValid($state,$rejected)) return $block?null:$state;
+        if(($state['retry_after']??0)>time() && empty($state['pending'])) return null;
+
+        // Never remove lock files: their inode is the mutex for all PHP workers.
+        if(kzmSharedTokenFile($lockPath,$uid)===null) {
+            $mask=umask(0077);
+            try { $new=@fopen($lockPath,'x+b'); }
+            finally { umask($mask); }
+            if(is_resource($new)) fclose($new);
+        }
+        $ls=kzmSharedTokenFile($lockPath,$uid);
+        if($ls===null) throw new RuntimeException('Cannot create Marzban cache lock');
+        $lock=@fopen($lockPath,'r+b');
+        if(!is_resource($lock)) throw new RuntimeException('Cannot open Marzban cache lock');
+        $fs=fstat($lock);
+        if($fs===false || $fs['ino']!==$ls['ino'] || $fs['dev']!==$ls['dev'])
+            throw new RuntimeException('Marzban cache lock changed');
+        $deadline=microtime(true)+13;
+        while(!flock($lock,LOCK_EX|LOCK_NB)) {
+            if(microtime(true)>=$deadline) throw new RuntimeException('Marzban token lock timeout');
+            usleep(50000);
+        }
+        // Double-check after locking: another worker may already have renewed it.
+        $state=kzmSharedTokenRead($path,$uid);
+        if(kzmSharedTokenValid($state,$rejected)) return $block?null:$state;
+        if(($state['retry_after']??0)>time()) return null;
+        // Put a short failure marker on disk before login, also covering a killed worker.
+        kzmSharedTokenWrite($dir,$path,$uid,['retry_after'=>time()+30,'pending'=>!$block]);
+        if($block) return null;
+        $state=kzmSharedTokenLogin($panel,$username,$password);
+        if($state===null) {
+            kzmSharedTokenWrite($dir,$path,$uid,['retry_after'=>time()+30]);
+            error_log('Marzban login failed; shared retry cooldown');
+            return null;
+        }
+        kzmSharedTokenWrite($dir,$path,$uid,$state);
+        return $state;
+    } catch(Throwable $e) {
+        // Fail closed; do not generate uncontrolled logins if cache permissions fail.
+        error_log('Marzban shared cache: '.$e->getMessage());
+        return null;
+    } finally {
+        if(is_resource($lock)) { flock($lock,LOCK_UN); fclose($lock); }
+    }
+}
 function getMarzbanToken($server_id){
-    global $connection,$botToken;
+    global $connection;
     $stmt=$connection->prepare("SELECT * FROM server_config WHERE id=?");
     $stmt->bind_param('i',$server_id); $stmt->execute();
     $server=$stmt->get_result()->fetch_assoc(); $stmt->close();
     if(!$server) return (object)['detail'=>'Server not found','success'=>false];
-    try {$panel=kzmMarzbanUrl($server['panel_url']);} catch(Throwable $e){return (object)['detail'=>$e->getMessage(),'success'=>false];}
-    // Avoid publicly accessible token files in the website directory.
-    $key=hash('sha256',$botToken.'|'.$panel.'|'.$server['username'].'|'.$server['password']);
-    $cacheDir=rtrim(sys_get_temp_dir(),DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR.'kzm_'.hash('sha256',$botToken);
-    if(!is_dir($cacheDir)) @mkdir($cacheDir,0700,true);
-    $private=is_dir($cacheDir)&&!is_link($cacheDir)&&((fileperms($cacheDir)&0777)===0700);
-    $cacheFile=$cacheDir.DIRECTORY_SEPARATOR.$key.'.json';
-    if($private && is_file($cacheFile)&&!is_link($cacheFile)){
-        $cached=json_decode((string)@file_get_contents($cacheFile));
-        if(!empty($cached->access_token)&&($cached->expires_at??0)>time()) return $cached;
-    }
-    $curl=curl_init($panel.'/api/admin/token');
-    curl_setopt_array($curl,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_POST=>true,
-        CURLOPT_POSTFIELDS=>http_build_query(['username'=>$server['username'],'password'=>$server['password']]),
-        CURLOPT_HTTPHEADER=>['Content-Type: application/x-www-form-urlencoded','Accept: application/json']]);
-    $json=kzmMarzbanResponse($curl);
-    if(!empty($json->access_token)){
-        $json->expires_at=time()+300;
-        if($private){$tmp=tempnam($cacheDir,'token_');if($tmp!==false){chmod($tmp,0600);file_put_contents($tmp,json_encode($json),LOCK_EX);rename($tmp,$cacheFile);}}
-        return $json;
-    }
-    return (object)['detail'=>'Marzban login failed','success'=>false];
+    $state=kzmSharedToken($server);
+    return $state===null?(object)['detail'=>'Marzban login failed','success'=>false]:(object)$state;
 }
 
 function getMarzbanJson($server_id, $token = null){
@@ -5207,7 +5421,7 @@ function getMarzbanJson($server_id, $token = null){
         ]
     ]);
 
-    $response = kzmMarzbanResponse($curl);
+    $response = kzmMarzbanResponse($curl,$server_info,$token,'GET',false);
 
     return $response;
 }
@@ -5252,7 +5466,7 @@ function getMarzbanUser($server_id, $remark, $token = null){
         'Authorization: Bearer ' . $token->access_token
     ));
 
-    $response = kzmMarzbanResponse($curl);
+    $response = kzmMarzbanResponse($curl,$server_info,$token,'GET',false);
 
     return $response;
 }
@@ -5288,7 +5502,7 @@ function getMarzbanHosts($server_id, $token = null){
         'Authorization: Bearer ' . $token->access_token
     ));
 
-    $response = kzmMarzbanResponse($curl);
+    $response = kzmMarzbanResponse($curl,$server_info,$token,'GET',false);
 
     return $response;
 }
@@ -5344,7 +5558,7 @@ function addMarzbanUser($server_id, $remark, $volume, $days, $plan_id, $token = 
     ));
     curl_setopt($curl, CURLOPT_POSTFIELDS, json_encode($postFields));
 
-    $response = kzmMarzbanResponse($curl);
+    $response = kzmMarzbanResponse($curl,$server_info,$token,'POST',true);
 
     if(isset($response->detail) || !isset($response->links)){
         $detail = $response->detail ?? "Unknown error";
@@ -5418,7 +5632,7 @@ function editMarzbanConfig($server_id, $info, $token = null){
             'Content-Type: application/json'
         ));
 
-        $enableResp = kzmMarzbanResponse($curl);
+        $enableResp = kzmMarzbanResponse($curl,$server_info,$token,'PUT',true);
 
         if(!is_object($enableResp) || isset($enableResp->detail) || !isset($enableResp->username)){
             $detail = $enableResp->detail ?? 'Invalid enable response';
@@ -5478,7 +5692,7 @@ function editMarzbanConfig($server_id, $info, $token = null){
         'Content-Type: application/json'
     ));
 
-    $response = kzmMarzbanResponse($curl);
+    $response = kzmMarzbanResponse($curl,$server_info,$token,'PUT',true);
 
     if(!is_object($response) || isset($response->detail) || !isset($response->username)){
         $detail = $response->detail ?? 'Invalid edit response';
@@ -5520,7 +5734,7 @@ function resetMarzbanTraffic($server_id, $remark, $token = null){
         'Authorization: Bearer ' . $token->access_token
     ));
 
-    $response = kzmMarzbanResponse($curl);
+    $response = kzmMarzbanResponse($curl,$server_info,$token,'POST',false);
 
     if(isset($response->detail)){
         $detail = $response->detail;
@@ -5561,7 +5775,7 @@ function renewMarzbanUUID($server_id, $remark, $token = null){
         'Authorization: Bearer ' . $token->access_token
     ));
 
-    $response = kzmMarzbanResponse($curl);
+    $response = kzmMarzbanResponse($curl,$server_info,$token,'POST',false);
 
     if(isset($response->detail)){
         $detail = $response->detail;
@@ -5603,7 +5817,7 @@ function deleteMarzban($server_id, $remark, $token = null){
         'Authorization: Bearer ' . $token->access_token
     ));
 
-    $response = kzmMarzbanResponse($curl);
+    $response = kzmMarzbanResponse($curl,$server_info,$token,'DELETE',false);
 
     if(isset($response->detail)){
         $detail = $response->detail;
@@ -5635,8 +5849,8 @@ function changeMarzbanState($server_id, $remark, $token = null){
 
     // گرفتن اطلاعات کاربر
     $configInfo = getMarzbanUser($server_id, $remark, $token);
-    if(isset($configInfo->msg)){ // بررسی خطا در getMarzbanUser
-        return (object) ['success'=>false, 'msg'=>$configInfo->msg];
+    if(isset($configInfo->msg)||isset($configInfo->detail)||!isset($configInfo->username)){ // بررسی خطا در getMarzbanUser
+        return (object) ['success'=>false, 'msg'=>$configInfo->msg??$configInfo->detail??'Invalid panel response'];
     }
 
     $panel_url .= '/api/user/' . urlencode($remark);
@@ -5663,7 +5877,7 @@ function changeMarzbanState($server_id, $remark, $token = null){
     ));
     curl_setopt($curl, CURLOPT_POSTFIELDS, json_encode($postFields));
 
-    $response = kzmMarzbanResponse($curl);
+    $response = kzmMarzbanResponse($curl,$server_info,$token,'PUT',true);
 
     if(isset($response->detail)){
         $detail = $response->detail;
