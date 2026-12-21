@@ -126,24 +126,149 @@ function kwPanelUrl($value) {
         isset($parts['user'])||isset($parts['pass'])||isset($parts['query'])||isset($parts['fragment'])) return null;
     return $url;
 }
-function kwToken($server,$force=false) {
-    static $tokens=[],$failures=[];
-    $panel=kwPanelUrl($server['panel_url']??'');
-    if ($panel===null) return null;
-    $key=hash('sha256',$panel.'|'.$server['username'].'|'.$server['password']);
-    if (!$force && !empty($tokens[$key]) && $tokens[$key]['until']>time()) return $tokens[$key]['token'];
-    if (!$force && ($failures[$key]??0)>time()) return null;
-    $res=kwHttp($panel.'/api/admin/token','POST',['Accept: application/json','Content-Type: application/x-www-form-urlencoded'],
-        http_build_query(['username'=>$server['username'],'password'=>$server['password']]));
-    $token=$res['json']['access_token']??null;
-    if ($res['error']||$res['status']!==200||!is_string($token)||$token==='') {
-        unset($tokens[$key]); $failures[$key]=time()+30;
-        kwLog('Panel login uncertain; server '.(int)$server['id'].' (HTTP '.$res['status'].')');
-        return null;
+// KZM shared Marzban token cache v2. Keep this block identical in both entrypoints.
+// The HTTP cron and Telegram webhook must run under the same PHP user and mount.
+function kzmSharedTokenExpiry($token, $response, $now) {
+    $end=$now+86400;
+    $known=false;
+    $parts=explode('.', $token);
+    if(count($parts)===3 && strlen($parts[1])<=16384) {
+        $p=strtr($parts[1], '-_', '+/');
+        $raw=base64_decode($p.str_repeat('=',(4-strlen($p)%4)%4),true);
+        $claims=$raw===false?null:json_decode($raw,true);
+        // JWT claims are only a cache lifetime hint, never proof of authentication.
+        if(is_array($claims) && isset($claims['exp']) && is_int($claims['exp'])) {
+            $end=min($end,$claims['exp']); $known=true;
+        }
     }
-    $tokens[$key]=['token'=>$token,'until'=>time()+240];
-    unset($failures[$key]);
-    return $token;
+    $ttl=$response['expires_in']??null;
+    if(is_int($ttl) || (is_string($ttl) && ctype_digit($ttl))) {
+        $end=min($end,$now+min(86400,(int)$ttl)); $known=true;
+    }
+    if(!$known) $end=$now+300;
+    if($end<=$now+1) return 0;
+    return $end-min(60,max(1,(int)(($end-$now)/10)));
+}
+function kzmSharedTokenFile($path,$uid) {
+    clearstatcache(true,$path);
+    $s=@lstat($path);
+    if($s===false) return null;
+    if(($s['mode']&0177777)!==0100600 || $s['uid']!==$uid || $s['nlink']!==1)
+        throw new RuntimeException('Unsafe Marzban cache file');
+    return $s;
+}
+function kzmSharedTokenRead($path,$uid) {
+    if(kzmSharedTokenFile($path,$uid)===null) return [];
+    $raw=@file_get_contents($path,false,null,0,65536);
+    $state=is_string($raw)?json_decode($raw,true):null;
+    if(!is_array($state)) throw new RuntimeException('Invalid Marzban cache state');
+    return $state;
+}
+function kzmSharedTokenWrite($dir,$path,$uid,$state) {
+    $tmp=@tempnam($dir,'token_');
+    if($tmp===false) throw new RuntimeException('Cannot create Marzban cache');
+    try {
+        if(dirname($tmp)!==realpath($dir) || !@chmod($tmp,0600) || kzmSharedTokenFile($tmp,$uid)===null)
+            throw new RuntimeException('Unsafe Marzban cache temp file');
+        $raw=json_encode($state,JSON_THROW_ON_ERROR);
+        if(@file_put_contents($tmp,$raw)!==strlen($raw) || !@rename($tmp,$path))
+            throw new RuntimeException('Cannot save Marzban cache');
+    } finally { if(is_file($tmp)) @unlink($tmp); }
+}
+function kzmSharedTokenValid($state,$rejected=null) {
+    return isset($state['access_token'],$state['expires_at']) &&
+        is_string($state['access_token']) && preg_match('/^[!-~]{1,16384}$/D',$state['access_token']) &&
+        is_int($state['expires_at']) && $state['expires_at']>time() &&
+        ($rejected===null || !hash_equals($state['access_token'],$rejected));
+}
+function kzmSharedTokenLogin($panel,$username,$password) {
+    $curl=curl_init($panel.'/api/admin/token');
+    if($curl===false) return null;
+    curl_setopt_array($curl,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_POST=>true,
+        CURLOPT_POSTFIELDS=>http_build_query(['username'=>$username,'password'=>$password]),
+        CURLOPT_HTTPHEADER=>['Content-Type: application/x-www-form-urlencoded','Accept: application/json'],
+        CURLOPT_CONNECTTIMEOUT=>5,CURLOPT_TIMEOUT=>12,CURLOPT_SSL_VERIFYPEER=>true,
+        CURLOPT_SSL_VERIFYHOST=>2,CURLOPT_FOLLOWLOCATION=>false]);
+    $raw=curl_exec($curl); $err=curl_errno($curl);
+    $status=(int)curl_getinfo($curl,CURLINFO_HTTP_CODE); curl_close($curl);
+    if($err || $status!==200 || !is_string($raw)) return null;
+    $data=json_decode($raw,true);
+    $token=$data['access_token']??null;
+    if(!is_string($token) || !preg_match('/^[!-~]{1,16384}$/D',$token)) return null;
+    $end=kzmSharedTokenExpiry($token,$data,time());
+    if(!$end) return null;
+    return ['access_token'=>$token,'token_type'=>'bearer','expires_at'=>$end];
+}
+// rejected: exact bearer that received HTTP 401. A different cached token wins.
+// block: second 401; suppress further logins for 30 seconds, without replaying writes.
+function kzmSharedToken($server,$rejected=null,$block=false) {
+    global $botToken;
+    $lock=null;
+    try {
+        $panel=rtrim(trim((string)($server['panel_url']??'')),'/');
+        $parts=parse_url($panel);
+        if(!is_array($parts)||strtolower($parts['scheme']??'')!=='https'||empty($parts['host'])||
+            isset($parts['user'])||isset($parts['pass'])||isset($parts['query'])||isset($parts['fragment'])||
+            empty($botToken)) return null;
+        $username=(string)($server['username']??''); $password=(string)($server['password']??'');
+        $key=hash_hmac('sha256',json_encode([$panel,$username,$password],JSON_THROW_ON_ERROR),(string)$botToken);
+        // Fixed non-web directory avoids differing PHP sys_temp_dir settings.
+        $dir='/var/tmp/kzm_marzban_v2_'.hash('sha256',(string)$botToken);
+        if(!is_dir($dir)) @mkdir($dir,0700);
+        clearstatcache(true,$dir); $st=@lstat($dir);
+        if($st===false || ($st['mode']&0177777)!==0040700 || !is_readable($dir) || !is_writable($dir) ||
+           (function_exists('posix_geteuid') && $st['uid']!==posix_geteuid()))
+            throw new RuntimeException('Marzban cache directory must be shared, private and owned by PHP user');
+        $uid=$st['uid']; $path=$dir.'/'.$key.'.json'; $lockPath=$dir.'/'.$key.'.lock';
+        $state=kzmSharedTokenRead($path,$uid);
+        if(kzmSharedTokenValid($state,$rejected)) return $block?null:$state;
+        if(($state['retry_after']??0)>time() && empty($state['pending'])) return null;
+
+        // Never remove lock files: their inode is the mutex for all PHP workers.
+        if(kzmSharedTokenFile($lockPath,$uid)===null) {
+            $mask=umask(0077);
+            try { $new=@fopen($lockPath,'x+b'); }
+            finally { umask($mask); }
+            if(is_resource($new)) fclose($new);
+        }
+        $ls=kzmSharedTokenFile($lockPath,$uid);
+        if($ls===null) throw new RuntimeException('Cannot create Marzban cache lock');
+        $lock=@fopen($lockPath,'r+b');
+        if(!is_resource($lock)) throw new RuntimeException('Cannot open Marzban cache lock');
+        $fs=fstat($lock);
+        if($fs===false || $fs['ino']!==$ls['ino'] || $fs['dev']!==$ls['dev'])
+            throw new RuntimeException('Marzban cache lock changed');
+        $deadline=microtime(true)+13;
+        while(!flock($lock,LOCK_EX|LOCK_NB)) {
+            if(microtime(true)>=$deadline) throw new RuntimeException('Marzban token lock timeout');
+            usleep(50000);
+        }
+        // Double-check after locking: another worker may already have renewed it.
+        $state=kzmSharedTokenRead($path,$uid);
+        if(kzmSharedTokenValid($state,$rejected)) return $block?null:$state;
+        if(($state['retry_after']??0)>time()) return null;
+        // Put a short failure marker on disk before login, also covering a killed worker.
+        kzmSharedTokenWrite($dir,$path,$uid,['retry_after'=>time()+30,'pending'=>!$block]);
+        if($block) return null;
+        $state=kzmSharedTokenLogin($panel,$username,$password);
+        if($state===null) {
+            kzmSharedTokenWrite($dir,$path,$uid,['retry_after'=>time()+30]);
+            error_log('Marzban login failed; shared retry cooldown');
+            return null;
+        }
+        kzmSharedTokenWrite($dir,$path,$uid,$state);
+        return $state;
+    } catch(Throwable $e) {
+        // Fail closed; do not generate uncontrolled logins if cache permissions fail.
+        error_log('Marzban shared cache: '.$e->getMessage());
+        return null;
+    } finally {
+        if(is_resource($lock)) { flock($lock,LOCK_UN); fclose($lock); }
+    }
+}
+function kwToken($server,$rejected=null,$block=false) {
+    $state=kzmSharedToken($server,$rejected,$block);
+    return $state['access_token']??null;
 }
 function kwPanelRequest($server,$remark,$method='GET') {
     $panel=kwPanelUrl($server['panel_url']??'');
@@ -154,9 +279,12 @@ function kwPanelRequest($server,$remark,$method='GET') {
     $res=kwHttp($url,$method,['Accept: application/json','Authorization: Bearer '.$token]);
     // Retry an authenticated read once after an explicit expired-token response.
     // Never automatically replay a DELETE after a timeout or ambiguous result.
-    if ($method==='GET' && !$res['error'] && $res['status']===401) {
-        $token=kwToken($server,true);
-        if ($token!==null) $res=kwHttp($url,'GET',['Accept: application/json','Authorization: Bearer '.$token]);
+    if (!$res['error'] && $res['status']===401) {
+        $token=kwToken($server,$token);
+        if ($method==='GET' && $token!==null) {
+            $res=kwHttp($url,'GET',['Accept: application/json','Authorization: Bearer '.$token]);
+            if (!$res['error'] && $res['status']===401) kwToken($server,$token,true);
+        }
     }
     return $res;
 }
@@ -263,8 +391,8 @@ function kwPendingPayment($o) {
 function kwDuplicateTarget($o,$server) {
     $panel=kwPanelUrl($server['panel_url']??'');
     $r=kwRow("SELECT COUNT(*) AS n FROM orders_list o LEFT JOIN server_config s ON s.id=o.server_id
-        WHERE o.status=1 AND BINARY o.remark=BINARY ? AND (o.server_id=? OR TRIM(TRAILING '/' FROM s.panel_url)=?)",
-        'sss',(string)$o['remark'],(string)$o['server_id'],$panel??'');
+        WHERE o.status=1 AND o.remark=? AND BINARY o.remark=BINARY ? AND (o.server_id=? OR TRIM(TRAILING '/' FROM s.panel_url)=?)",
+        'ssss',(string)$o['remark'],(string)$o['remark'],(string)$o['server_id'],$panel??'');
     return (int)($r['n']??0)!==1;
 }
 function kwLegacyEligible($o,$server,$now) {
