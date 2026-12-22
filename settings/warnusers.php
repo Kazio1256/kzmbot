@@ -401,11 +401,12 @@ function kwLegacyEligible($o,$server,$now) {
         && kwUInt($o['date']??null)!==null && (int)$o['date']>0 && (int)$o['date']<=$now-KW_LEGACY_AGE
         && ((int)($o['expire_date']??0)<=0 || (int)$o['expire_date']<=$now-KW_LEGACY_AGE);
 }
-function kwTelegram($uid,$message,$keys=[]) {
+function kwTelegram($uid,$message,$keys=[],$parse=null) {
     global $botToken,$kwDry;
     if ($kwDry) { kwLog('DRY-RUN: would send notification'); return true; }
     if (!preg_match('/^[1-9][0-9]{0,18}$/D',(string)$uid)) return false;
     $body=['chat_id'=>(string)$uid,'text'=>$message,'disable_web_page_preview'=>'true'];
+    if($parse!==null) $body['parse_mode']=$parse;
     if ($keys) $body['reply_markup']=json_encode(['inline_keyboard'=>$keys],JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR);
     $res=kwHttp('https://api.telegram.org/bot'.$botToken.'/sendMessage','POST',
         ['Content-Type: application/x-www-form-urlencoded'],http_build_query($body));
@@ -498,10 +499,20 @@ function kwDeliverDeletion($id,$identity,$state,$deletedAt) {
         $d['admin_attempts']=(int)($d['admin_attempts']??0)+1;
         $labels=['time'=>'انقضای زمان؛ حذف از مرزبان تأیید شد','volume'=>'اتمام حجم؛ حذف از مرزبان تأیید شد',
             'missing'=>'عدم وجود در مرزبان پس از تأییدهای جداگانه','legacy'=>'رکورد قدیمی سنایی/سرور حذف‌شده بدون پلن'];
-        $msg="🗑 گزارش پاکسازی سرویس | KZM\n━━━━━━━━━━━━━━\n👤 کاربر: ".$d['uid']."\n📦 سرویس: ".$d['remark'].
-            "\n🆔 سفارش: ".$id."\n🌍 شناسه سرور: ".$d['server']."\n📌 دلیل: ".($labels[$reason]??'پاکسازی تأییدشده').
+        $name=(string)$d['uid'];
+        try {
+            $customer=kwRow('SELECT name FROM users WHERE userid=? LIMIT 1','s',$name);
+            if(trim((string)($customer['name']??''))!=='') $name=html_entity_decode((string)$customer['name'],ENT_QUOTES|ENT_HTML5,'UTF-8');
+        } catch(Throwable $ignored) {}
+        $name=trim(preg_replace('/[\p{Cc}\x{202A}-\x{202E}\x{2066}-\x{2069}]+/u',' ',$name)??(string)$d['uid']);
+        if(preg_match('/^(.{80}).+$/us',$name,$m)) $name=$m[1].'…';
+        $esc=static fn($v)=>htmlspecialchars((string)$v,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8');
+        static $cleanupTemplate=null;
+        if($cleanupTemplate===null){include __DIR__.'/values.php';$cleanupTemplate=$reportValues['cleanup'];}
+        $msg=strtr($cleanupTemplate,['{name}'=>$esc($name)])."\n\n👤 کاربر: ".$esc($d['uid'])."\n📦 سرویس: ".$esc($d['remark']).
+            "\n🆔 سفارش: ".$esc($id)."\n🌍 شناسه سرور: ".$esc($d['server'])."\n📌 دلیل: ".($labels[$reason]??'پاکسازی تأییدشده').
             "\n✅ رکورد ربات حذف شد\n🕒 زمان ایران: ".date('Y-m-d H:i:s',$deletedAt);
-        $d['admin_sent']=!empty($admin) && kwTelegram($admin,$msg);
+        $d['admin_sent']=!empty($admin) && kwTelegram($admin,$msg,[],'HTML');
     }
     $state['deleted']=$d;
     $pending=(!empty($d['user_sent']) || (int)($d['user_attempts']??0)>=5)
