@@ -1,20 +1,15 @@
 <?php
-include "../baseInfo.php";
-include "../config.php";
-$connection = new mysqli('localhost',$dbUserName,$dbPassword,$dbName);
-if($connection->connect_error){
-    exit("error " . $connection->connect_error);  
-}
-$connection->set_charset("utf8mb4");
+require_once __DIR__."/../config.php";
 if(isset($_GET['token'])){
 $token = $_GET['token'];
-    if(preg_match('/[a-zA-Z0-9]{30}/',$token)){
+    if(is_string($token) && preg_match('/^[a-zA-Z0-9_-]{30,512}$/D',$token)){
         $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `token` = ?");
         $stmt->bind_param("s", $token);
         $stmt->execute();
         $info = $stmt->get_result()->fetch_assoc();
         $stmt->close();
         
+        if(!$info || !hash_equals((string)$info['token'],$token)){http_response_code(404);exit('Wrong token');}
         $remark = $info['remark'];
         $uuid = $info['uuid']??"0";
         $server_id = $info['server_id'];
@@ -40,7 +35,14 @@ $token = $_GET['token'];
         $stmt->close();
         $serverType = $server_info['type'];
 
-        $response = getJson($server_id)->obj;
+        if($serverType==='marzban'){
+            $live=getMarzbanUser($server_id,$remark);
+            if(!is_object($live)||($live->username??null)!==$remark||!is_array($live->links??null)){http_response_code(503);exit('Service unavailable');}
+            header('Content-Type: text/plain; charset=UTF-8');
+            header('Cache-Control: no-store');
+            echo base64_encode(implode("\n",array_filter($live->links,'is_string')));exit;
+        }
+        $response = getJson($server_id)->obj??[];
         if($inbound_id == 0) {
             foreach($response as $row){
                 $clientInbound = $row->id;
