@@ -414,17 +414,17 @@ function kzmDigitalNotify(array $p,string $title): bool {
     $uid=(string)$p['user_id'];
     $u=kzmRRows('SELECT name,username,phone,wallet FROM users WHERE userid=?','s',$uid)[0]??[];
     $method=$p['state']==='paid_with_wallet'?'کیف پول':'کارت به کارت';
-    $msg=$title."\n━━━━━━━━━━━━━━━━━━━━\n".kzmDigitalOrderText($p,true).
-        "\n👤 نام: ".($u['name']??'')."\n🆔 ".$uid."\n🔗 @".ltrim((string)($u['username']??''),'@').
+    $msg=kzmREscape($title."\n\n".kzmDigitalOrderText($p,true)).
+        "\n👤 نام: <b>".kzmREscape(kzmRDisplayName($u['name']??'',80))."</b>".kzmREscape("\n🆔 ".$uid."\n🔗 @".ltrim((string)($u['username']??''),'@').
         "\n📱 ".($u['phone']??'')."\n💳 روش: ".$method."\n💰 موجودی کیف پول: ".kzmRMoney((int)($u['wallet']??0)).
-        "\n🕒 زمان ایران: ".(new DateTimeImmutable('now',new DateTimeZone('Asia/Tehran')))->format('Y/m/d H:i:s');
+        "\n🕒 زمان ایران: ".(new DateTimeImmutable('now',new DateTimeZone('Asia/Tehran')))->format('Y/m/d H:i:s'));
     $support=kzmAppleSupportId();$ok=false;
     try{
-        $sent=sendMessage($msg,kzmDigitalKeys([kzmDigitalKey('📦 مشاهده سفارش','manage:'.$p['hash_id']),[['text'=>'مشاهده مشتری','url'=>'tg://user?id='.$uid]]]),null,$support);
+        $sent=sendMessage($msg,kzmDigitalKeys([kzmDigitalKey('📦 مشاهده سفارش','manage:'.$p['hash_id']),[['text'=>'مشاهده مشتری','url'=>'tg://user?id='.$uid]]]),'HTML',$support);
         $ok=!empty($sent->ok);
     }catch(Throwable $e){}
     if((string)$admin===$support)return $ok;
-    $sent=sendMessage($msg."\n📨 اعلان پشتیبان: ".($ok?'موفق':'ناموفق؛ سفارش در مدیریت محفوظ است'),null,null,(string)$admin);
+    $sent=sendMessage($msg."\n📨 اعلان پشتیبان: ".($ok?'موفق':'ناموفق؛ سفارش در مدیریت محفوظ است'),null,'HTML',(string)$admin);
     return !empty($sent->ok)&&$ok;
 }
 function kzmDigitalAfterPaid(string $hash): void {
@@ -443,10 +443,11 @@ function kzmDigitalPay(string $hash,string $method): void {
     if($method==='card')try{editKeys(kzmDigitalKeys([[['text'=>'✅ پرداخت تأیید شد','callback_data'=>'dontsendanymore']]]));}catch(Throwable $e){}
     kzmDigitalAfterPaid($hash);
 }
-function kzmDigitalCardPrompt(string $hash): void {
+function kzmDigitalCardPrompt(string $hash,?string $cardId=null): void {
     global $connection,$from_id,$paymentKeys,$botState;
     $uid=(string)$from_id;
-    $card=trim((string)($paymentKeys['bankAccount']??''));$holder=trim((string)($paymentKeys['holderName']??''));
+    $selected=kzmCardSelection($cardId);
+    $card=$selected['number']??'';$holder=$selected['holder']??'';
     $connection->begin_transaction();
     try{
         $p=kzmDigitalOrder($hash,$uid,true);
@@ -464,11 +465,11 @@ function kzmDigitalCardPrompt(string $hash): void {
     }catch(Throwable $e){$connection->rollback();throw $e;}
     setUser('kdReceipt:'.$hash);
     $late=!kzmDigitalFullPrice($p) || time()>(int)$p['card_issued_at']+1800 || !preg_match('/^[0-9 -]{16,24}$/D',$card) || strlen(preg_replace('/\D/','',$card))!==16 || $holder==='';
-    $instruction=$late?'اگر قبلاً واریز کرده‌اید، تصویر رسید را ارسال کنید. برای واریز جدید فاکتور تازه بگیرید.':
-        "💳 شماره کارت: ".$card."\n👤 به نام: ".$holder."\n\nمبلغ دقیق را واریز و تصویر رسید را ارسال کنید. مهلت واریز: ۳۰ دقیقه از نمایش شماره کارت.";
-    kzmDigitalShow(kzmDigitalOrderText($p)."\n\n".$instruction,[
+    $instruction=$late?kzmCardText('digital_late'):
+        kzmCardText('digital_instruction',['{number}'=>$card,'{holder}'=>$holder]);
+    kzmDigitalShow(kzmDigitalOrderText($p)."\n\n".$instruction,array_merge([
         kzmDigitalKey('🔙 مشاهده سفارش','detail:'.$hash,'danger'),kzmDigitalSupportKey()
-    ]);
+    ],$late?[]:kzmCardOtherRows('kdReceipt:'.$hash)));
 }
 function kzmDigitalReceiptKeys(string $h): string {return kzmDigitalKeys([
     kzmDigitalKey('✅ تأیید پرداخت (پس از بررسی بانک)','approve:'.$h,'success'),
