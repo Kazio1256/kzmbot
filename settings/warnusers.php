@@ -52,7 +52,7 @@ if (!$kwWeb && in_array('--help', $argv??[], true)) {
     echo "Usage: php warnusers.php [--dry-run] [--audit-legacy]\n";
     exit(0);
 }
-define('KW_GRACE', 86400);              // 24 hours after confirmed expiry warning
+define('KW_GRACE', 5*86400);            // 5 days after confirmed final warning
 define('KW_MISSING_SPAN', 3600);        // at least 1 hour between first/last 404
 define('KW_MISSING_INTERVAL', 600);     // separate observations, at least 10 minutes
 define('KW_MISSING_COUNT', 3);
@@ -375,7 +375,7 @@ function kwPendingPayment($o) {
     $pattern='^INCREASE_(DAY|VOLUME)_'.$orderId.'_[0-9]+$';
     $rows=kwRows("SELECT type,plan_id,description FROM pays WHERE user_id=? AND
         (state IN ('have_sent','sending_receipt','processing','review_required') OR
-        (state='pending' AND (request_date>=? OR (payid IS NOT NULL AND payid<>''))))
+        (state='pending' AND request_date>=?))
         AND (type IN ('RENEW_ACCOUNT','RENEW_SCONFIG') OR type REGEXP ?)",
         'sis',(string)$o['userid'],time()-86400,$pattern);
     foreach ($rows as $p) {
@@ -448,7 +448,7 @@ function kwNoticeFull($remark,$remaining) {
         از سرویس اشتراک $remark تنها ($remaining) باقی مانده است. 
 لطفا از بخش اکانت های من با استفاده از گزینه تمدید و شارژ مجدد سرویس اشتراک خود را تمدید کنید درصورتی که هنوز زمان سرویس شما تمام نشده میتوانید با گزینه افزایش حجم حجم سرویس خود را به میزان مورد نیاز افزایش دهید .
 
-🚫نکته : بعد از دریافت این اعلان فقط⚠️ 24 ساعت ⚠️فرصت دارید اکانت رو تمدید کنید . درصورت باقی ماندن اشتراک بدون حجم یا زمان اکانت از سرور حذف خواهد شد و قابل تمدید نمیباشد .
+🚫نکته : بعد از دریافت این اعلان فقط⚠️ ۵ روز ⚠️فرصت دارید اکانت رو تمدید کنید . درصورت باقی ماندن اشتراک بدون حجم یا زمان اکانت از سرور حذف خواهد شد و قابل تمدید نمیباشد .
 
 آموزش تمدید یا شارژ اشتراک : 
 
