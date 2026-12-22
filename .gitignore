@@ -1,0 +1,5 @@
+/baseInfo.php
+/phpqrcode/temp/*
+!/phpqrcode/temp/.gitkeep
+*.log
+.env
