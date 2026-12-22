@@ -60,9 +60,8 @@ function kzmAutoEligibleFor(array $p,array $u,array $state,int $now): bool {
         && in_array($scope,['0','1','2'],true)
         && ($scope==='2'||($scope==='0'&&$agent)||($scope==='1'&&!$agent))
         && ($p['state']??'')==='have_sent'
-        && empty($p['payid'])
-        && (int)($p['request_date']??0)>0
-        && (int)$p['request_date']<=$now-kzmAutoMinutes($state)*60
+        && (int)($p['receipt_sent_at']??0)>0
+        && (int)$p['receipt_sent_at']<=$now-kzmAutoMinutes($state)*60
         && preg_match('/^[1-9][0-9]{0,18}$/D',(string)($p['chat_id']??''))
         && preg_match('/^[1-9][0-9]{0,18}$/D',(string)($p['message_id']??''))
         && kzmAutoHandler($p)!==null;
@@ -153,8 +152,8 @@ function kzmAutoFallbackReport(array $e): string {
         '👛 موجودی قبل: '.number_format((int)($l['wallet_before']??0)).' تومان',
         '💵 موجودی فعلی: '.number_format((int)($u['wallet']??0)).' تومان',
         '🔖 شناسه پرداخت: <code>'.kzmAutoEscape($p['hash_id']??$e['pay_id']).'</code>',
-        '🕒 زمان ثبت سفارش: '.date('Y-m-d H:i:s',(int)($p['request_date']??0)),
-        '⌛ مدت انتظار: '.max(0,(int)floor((strtotime($e['created_at']??'now')-(int)($p['request_date']??0))/60)).' دقیقه',
+        '🕒 زمان ارسال رسید: '.date('Y-m-d H:i:s',(int)($p['receipt_sent_at']??0)),
+        '⌛ مدت انتظار: '.max(0,(int)floor((strtotime($e['created_at']??'now')-(int)($p['receipt_sent_at']??0))/60)).' دقیقه',
         '🤖 انجام‌دهنده: سیستم خودکار، بدون بررسی بانکی',
     ];
     $planId=(int)($p['plan_id']??0);
@@ -314,11 +313,22 @@ function kzmAutoDrain(float $deadline): void {
     }
 }
 function kzmAutoRevenueReport(array $state): void {
-    // Preserve the established daily revenue schedule independent of auto approval.
+    // At-most-once daily report: reserve by Tehran date BEFORE contacting Telegram.
     $channel=$state['rewardChannel']??null;
     if (!$channel || (int)date('H')!==1 || (int)date('i')>1) return;
+    $date=date('Y-m-d');
+    if(!kzmSchemaTableExists('kzm_daily_revenue_report')){
+        $connection=$GLOBALS['connection'];
+        if(!$connection->query("CREATE TABLE IF NOT EXISTS kzm_daily_revenue_report (report_date DATE PRIMARY KEY,status VARCHAR(16) NOT NULL) ENGINE=InnoDB"))throw new RuntimeException('Daily report table initialization failed');
+    }
     $rows=kzmRRows("SELECT SUM(price) AS total FROM pays WHERE request_date>=? AND state IN ('paid','approved')",'i',time()-86400);
-    sendMessage("🔰 درآمد ربات در ۲۴ ساعت گذشته\n\n💰 مبلغ : ".number_format((int)($rows[0]['total']??0))." تومان\n🕐 بازه ارسال گزارش : بین 01:00 تا 01:01 بامداد",null,null,$channel);
+    $s=kzmSql("INSERT IGNORE INTO kzm_daily_revenue_report (report_date,status) VALUES (?,'reserved')",'s',$date);
+    $fresh=$s->affected_rows===1;$s->close();
+    if(!$fresh)return;
+    $r=sendMessage("🔰 درآمد ربات در ۲۴ ساعت گذشته\n\n💰 مبلغ : ".number_format((int)($rows[0]['total']??0))." تومان\n🕐 بازه ارسال گزارش : بین 01:00 تا 01:01 بامداد",null,null,$channel);
+    $status=!empty($r->ok)?'sent':'uncertain';
+    $s=kzmSql("UPDATE kzm_daily_revenue_report SET status=? WHERE report_date=?",'ss',$status,$date);$s->close();
+    if($status!=='sent')error_log('KZM daily revenue: delivery uncertain for '.$date.'; no automatic duplicate');
 }
 function kzmAutoRun(): void {
     global $connection,$dbName,$botState,$admin,$from_id,$message_id,$markup,$time;
@@ -342,18 +352,19 @@ function kzmAutoRun(): void {
         // Drain previous reports even after the operator switches auto approval off.
         kzmAutoDrain(min($deadline,microtime(true)+8));
         if (!$enabled || microtime(true)>=$deadline) return;
+        kzmEnsureReceiptTime();
         $cutoff=time()-kzmAutoMinutes($botState)*60;
         $scope=(string)($botState['cartToCartAutoAcceptType']??'2');
         if (!in_array($scope,['0','1','2'],true)) return;
         $candidates=kzmRRows("SELECT p.* FROM pays p
-            WHERE p.state='have_sent' AND p.request_date>0 AND p.request_date<=?
-            AND (p.payid IS NULL OR p.payid='') AND p.message_id>0 AND p.chat_id>0
+            WHERE p.state='have_sent' AND p.receipt_sent_at>0 AND p.receipt_sent_at<=?
+            AND p.message_id>0 AND p.chat_id>0
             AND NOT EXISTS (SELECT 1 FROM kzm_auto_receipt_events e WHERE e.pay_id=p.id)
             AND (p.type IN ('INCREASE_WALLET','BUY_SUB','RENEW_ACCOUNT','RENEW_SCONFIG')
                  OR p.type REGEXP '^INCREASE_(DAY|VOLUME)_[0-9]+_[0-9]+$')
             AND EXISTS (SELECT 1 FROM users u WHERE u.userid=CAST(p.user_id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_persian_ci
                 AND (?='2' OR (?='0' AND u.is_agent=1) OR (?='1' AND u.is_agent<>1)))
-            ORDER BY p.request_date,p.id LIMIT 10",'isss',$cutoff,$scope,$scope,$scope);
+            ORDER BY p.receipt_sent_at,p.id LIMIT 10",'isss',$cutoff,$scope,$scope,$scope);
         foreach ($candidates as $p) {
             if (microtime(true)>=$deadline) break;
             $handler=kzmAutoHandler($p);
