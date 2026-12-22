@@ -427,35 +427,6 @@ function kzmBcWork($deadline) {
     }
 }
 
-function kzmBcRefreshRates($deadline) {
-    // Preserve the original hourly price refresh, independently of message dispatch.
-    // A failed rate lookup never overwrites the existing prices or blocks the queue.
-    $remainingMs = (int)(($deadline - microtime(true) - 0.5) * 1000);
-    if ($remainingMs < 1200) return;
-    $row = kzmBcOne("SELECT value FROM setting WHERE type='BOT_STATES' LIMIT 1");
-    if (!$row) return;
-    $state = json_decode($row['value'], true);
-    if (!is_array($state) || (int)($state['rateLimit'] ?? 0) >= time()) return;
-    $ch = curl_init('https://api.pooleno.ir/v1/currency/short-name/trx?type=buy');
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER=>true, CURLOPT_CONNECTTIMEOUT_MS=>1000,
-        CURLOPT_TIMEOUT_MS=>min(3000, $remainingMs), CURLOPT_NOSIGNAL=>true,
-        CURLOPT_SSL_VERIFYPEER=>true, CURLOPT_SSL_VERIFYHOST=>2
-    ]);
-    $raw = curl_exec($ch);
-    $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-    if ($code !== 200 || !is_string($raw)) return;
-    $rate = json_decode($raw, true);
-    if (!is_array($rate) || !is_numeric($rate['priceUsdt'] ?? null) || !is_numeric($rate['priceFiat'] ?? null)) return;
-    $usd = round((float)$rate['priceUsdt'], 2);
-    $trx = round((float)$rate['priceFiat'] / 10, 2);
-    if (!is_finite($usd) || !is_finite($trx) || $usd <= 0 || $trx <= 0) return;
-    // Read-modify-write only these three keys, without overwriting other settings.
-    kzmBcQuery("UPDATE setting SET value=JSON_SET(value,'$.USDRate',?,'$.TRXRate',?,'$.rateLimit',?)
-        WHERE type='BOT_STATES' AND JSON_VALID(value)", 'ddi', $usd, $trx, time()+3600);
-}
-
 $kzmBcLock = 'kzm_bc_' . substr(hash('sha256', (string)$dbName), 0, 48);
 $kzmBcLocked = false;
 try {
@@ -472,11 +443,7 @@ try {
             error_log('KZM broadcast worker failed: ' . $e->getMessage());
             http_response_code(500);
         }
-        try {
-            kzmBcRefreshRates($kzmBcDeadline);
-        } catch (Throwable $e) {
-            error_log('KZM currency refresh failed: ' . $e->getMessage());
-        }
+
     }
 } catch (Throwable $e) {
     error_log('KZM broadcast lock failed: ' . $e->getMessage());
