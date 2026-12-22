@@ -67,7 +67,7 @@ function kzmButtonStyle($button, $buttonValues = []){
     // Purchases, personal account selection, receipts, and wallet top-ups.
     // Exact callbacks work even for arbitrary service names (e.g. Diamond).
     if (in_array($callback, [
-    'buySubscription', 'mySubscriptions', 'agentOneBuy',
+    'kzmVpnMenu', 'buySubscription', 'mySubscriptions', 'agentOneBuy',
     'agentMuchBuy', 'agentConfigsList', 'increaseMyWallet',
     'increaseUserWallet', 'unbanUser'
 ], true) ||
@@ -81,6 +81,10 @@ function kzmButtonStyle($button, $buttonValues = []){
         preg_match('/^(?:[^\p{L}\p{N}]*)(?:ارسال(?: تصویر| عکس)? رسید|فرستادن رسید|ارسال فیش|شارژ کیف پول|خرید اکانت جدید|اکانت های من|اکانتهای من|پرداخت کردم|ت[اأ]یید رسید)/u', $label)) {
         return 'success';
     }
+
+    // Apple store: preserve explicit styles for its own callbacks only.
+    if (str_starts_with($callback, 'kzmApple:') &&
+        in_array($button['style'] ?? null, ['success','danger','primary'], true)) return $button['style'];
 
     // All remaining actions (support, guidance, settings, discounts) are blue.
     return 'primary';
@@ -153,9 +157,33 @@ function bot($method, $datas = [], $broadcastTimeoutMs = null){
     }
     return $result ?? (object)['ok'=>false];
 }
+// Read the current wallet once per VPN checkout request; don't modify admin/owner reports.
+function kzmVpnCheckoutBalance($txt,$ci) {
+    global $connection,$from_id,$chat_id,$chat_type,$userInfo,$data,$update;
+    if (!defined('KZM_WEBHOOK_ENTRY') || defined('KZM_AUTO_CRON') || !empty($GLOBALS['kzmAutoContext']) ||
+        (string)$ci!==(string)$from_id || (string)$chat_id!==(string)$from_id || ($chat_type??'private')!=='private' ||
+        !is_string($txt) || str_starts_with($txt,'💰 موجودی کیف پول:') || strlen($txt)>7200 || preg_match_all('/./us',$txt)>3900) return $txt;
+    $callback=isset($update->callback_query);
+    $active=$callback?(string)($data!==''?$data:($update->callback_query->data??'')):(string)($userInfo['step']??'');
+    if (!preg_match('/^(?:buySubscription$|agentOneBuy$|agentMuchBuy$|select(?:Server|Category|Plan|CustomePlan|CustomPlan(?:GB|Day)?|PlanDayIncrease)[0-9]|enter(?:Account|CustomPlan)Name[0-9]|buy(?:Random|Cancel)Name:|kzmR(Coupon|Discount)|haveDiscount(?:Custom|SelectPlan|Renew)_|discount(?:CustomPlanDay|SelectPlan|Renew)|renewAccount[0-9]|rnSvc(?:Cat|Plan)[0-9]|increaseA(?:Day|Volume)[0-9]|increaseVolumePlan[0-9]|pay(?:Custom|Renew|IncreaseDay|Increase)?With(?:CartToCart|Wallet))/D',$active))
+        return $txt;
+    // Do not prepend a stale balance to a receipt confirmation, delivery or report.
+    if (preg_match('/^(?:pay.*WithWallet|pay.*WithCartToCart)/D',$active) && (!$callback || str_contains($active,'WithWallet'))) return $txt;
+    static $wallet=null;
+    try {
+        if ($wallet===null) {
+            $s=$connection->prepare('SELECT wallet FROM users WHERE userid=?');
+            $uid=(string)$from_id;$s->bind_param('s',$uid);$s->execute();
+            $r=$s->get_result();$wallet=$r->num_rows===1?(int)$r->fetch_assoc()['wallet']:false;$s->close();
+        }
+        if ($wallet===false) return $txt;
+        return '💰 موجودی کیف پول: '.number_format($wallet)." تومان\n━━━━━━━━━━━━━━━━━━━━\n\n".$txt;
+    } catch (Throwable $e) { return $txt; }
+}
 function sendMessage($txt, $key = null, $parse ="MarkDown", $ci= null, $msg = null){
     global $from_id;
     $ci = $ci??$from_id;
+    $txt=kzmVpnCheckoutBalance($txt,$ci);
     return bot('sendMessage',[
         'chat_id'=>$ci,
         'text'=>$txt,
@@ -178,6 +206,7 @@ function editKeys($keys = null, $msgId = null, $ci = null){
 function editText($msgId, $txt, $key = null, $parse = null, $ci = null){
     global $from_id;
     $ci = $ci??$from_id;
+    $txt=kzmVpnCheckoutBalance($txt,$ci);
 
     return bot('editMessageText', [
         'chat_id' => $ci,
@@ -390,7 +419,23 @@ $cancelKey=json_encode(['keyboard'=>[
 ],'resize_keyboard'=>true]);
 $removeKeyboard = json_encode(['remove_keyboard'=>true]);
 
+// Store selection: one full-width button per row.
 function getMainKeys(){
+    global $buttonValues;
+    $mainKeys = [
+        [['text'=>($buttonValues['vpn_store'] ?? '🛍️ خرید و مدیریت اشتراک VPN'),'callback_data'=>'kzmVpnMenu']],
+        [['text'=>$buttonValues['sharj'],'callback_data'=>'increaseMyWallet']],
+        [['text'=>$buttonValues['my_tickets'],'callback_data'=>'supportSection']],
+    ];
+    // Customers see Apple only after a manager enables the completed store.
+    if (is_file(__DIR__.'/appleidbot.php') && (kzmIsManager() || ($GLOBALS['botState']['appleStoreEnabled']??'off')==='on'))
+        array_splice($mainKeys,1,0,[[['text'=>str_replace('🍏','🍎',($buttonValues['apple_store']??'🍎 خرید اپل آیدی')),'callback_data'=>'kzmApple:menu','style'=>'success']]]);
+    if(kzmIsManager()) $mainKeys[] = [['text'=>"مدیریت ربات ⚙️",'callback_data'=>"managePanel"]];
+    return kzmStyleReplyMarkup(['inline_keyboard'=>$mainKeys]);
+}
+
+// Keep the existing VPN menu, including custom buttons and role/feature gates.
+function getVpnKeys(){
     global $connection, $userInfo, $from_id, $admin, $botState, $buttonValues;
     $mainKeys = array();
     $temp = array();
@@ -471,6 +516,7 @@ $mainKeys = array_merge($mainKeys, [
     }
     array_push($mainKeys,$temp);
     if(kzmIsManager()) array_push($mainKeys,[['text'=>"مدیریت ربات ⚙️",'callback_data'=>"managePanel"]]);
+    $mainKeys[] = [['text'=>$buttonValues['back_to_main'],'callback_data'=>'mainMenu']];
     return kzmStyleReplyMarkup(['inline_keyboard'=>$mainKeys]);
 }
 function getAgentKeys(){
@@ -498,9 +544,9 @@ function getAdminKeys(){
         [['text'=>$buttonValues['bot_reports'],'callback_data'=>"botReports"],['text'=>$buttonValues['message_to_user'],'callback_data'=>"messageToSpeceficUser"]],
         [['text'=>$buttonValues['user_reports'],'callback_data'=>"userReports"]],
         [['text'=>'🎁 مدیریت همکاری و پاداش','callback_data'=>'kzmRAdmin']],
+        (is_file(__DIR__.'/appleidbot.php')?[['text'=>($buttonValues['apple_admin']??'🍏 مدیریت اپل آیدی'),'callback_data'=>'kzmApple:admin','style'=>'primary']]:[]),
         (kzmIsManager()?[['text'=>$buttonValues['admins_list'],'callback_data'=>"adminsList"],['text'=>'مدیریت پشتیبان رسید','callback_data'=>'receiptSupportSettings']]:[]),
         (kzmIsManager() ? [['text'=>$buttonValues['increase_wallet'],'callback_data'=>'increaseUserWallet'],['text'=>$buttonValues['decrease_wallet'],'callback_data'=>'decreaseUserWallet']] : []),
-        (kzmIsManager() ? [['text'=>'⚠️ پرداخت‌های نیازمند بررسی','callback_data'=>'kzmPaymentReviews']] : []),
         [['text'=>$buttonValues['create_account'],'callback_data'=>"createMultipleAccounts"],
         ['text'=>$buttonValues['gift_volume_day'],'callback_data'=>"giftVolumeAndDay"]],
         [['text'=>$buttonValues['ban_user'],'callback_data'=>"banUser"],['text'=>$buttonValues['unban_user'],'callback_data'=>"unbanUser"]],
