@@ -136,7 +136,7 @@ function kzmAutoEscape($x): string {return htmlspecialchars((string)$x,ENT_QUOTE
 function kzmAutoFallbackReport(array $e): string {
     $p=kzmRRows('SELECT * FROM pays WHERE id=?','i',(int)$e['pay_id'])[0]??[];
     $u=kzmRRows('SELECT name,username,phone,wallet FROM users WHERE userid=?','s',(string)($p['user_id']??''))[0]??[];
-    $l=kzmRRows('SELECT wallet_before FROM kzm_payment_log WHERE pay_id=?','i',(int)$e['pay_id'])[0]??[];
+    $l=kzmRRows('SELECT wallet_before,detail FROM kzm_payment_log WHERE pay_id=?','i',(int)$e['pay_id'])[0]??[];
     $ok=$e['outcome']==='approved';
     $type=(string)($p['type']??'');
     $kind=['BUY_SUB'=>'خرید سرویس','RENEW_ACCOUNT'=>'تمدید سرویس','RENEW_SCONFIG'=>'تمدید سرویس','INCREASE_WALLET'=>'شارژ کیف پول'][$type]??(strpos($type,'INCREASE_DAY_')===0?'افزایش مدت':'افزایش حجم');
@@ -145,7 +145,7 @@ function kzmAutoFallbackReport(array $e): string {
         $ok?'🟢 وضعیت: تکمیل شده':'🔴 وضعیت: نامطمئن؛ پرداخت یا تأیید مجدد انجام نشود',
         '🛒 نوع سفارش: '.kzmAutoEscape($kind),
         '💳 مبلغ: '.number_format((int)($p['price']??0)).' تومان',
-        '👤 نام: '.kzmAutoEscape($u['name']??'ثبت نشده'),
+        '👤 نام: <b>'.kzmAutoEscape(kzmRDisplayName($u['name']??'ثبت نشده',80)).'</b>',
         '▫️ نام کاربری: '.kzmAutoEscape($u['username']??'ثبت نشده'),
         '🆔 آیدی عددی: <code>'.kzmAutoEscape($p['user_id']??'').'</code>',
         '📱 شماره تماس: '.kzmAutoEscape($u['phone']??'ثبت نشده'),
@@ -186,6 +186,11 @@ function kzmAutoFallbackReport(array $e): string {
         }
     }
     if (!empty($p['agent_count'])) $lines[]='🔢 تعداد: '.(int)$p['agent_count'];
+    if(!$ok && preg_match_all('/^stopped_phase=([a-z0-9_]+)(?:; failure=([A-Za-z0-9 _.=|:-]{1,180}))?$/m',(string)($l['detail']??''),$matches,PREG_SET_ORDER)){
+        $last=end($matches);
+        $lines[]='مرحله: '.kzmAutoEscape($last[1]);
+        if(!empty($last[2]))$lines[]='خطا: '.kzmAutoEscape($last[2]);
+    }
     return implode("\n",$lines);
 }
 function kzmAutoRevenueChannelId(array $state): string {
