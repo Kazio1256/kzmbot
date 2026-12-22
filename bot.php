@@ -1020,10 +1020,15 @@ function kzmReferralEnsureSchema(): void {
     $ready=true;
 }
 
+// Referral eligibility is intentionally separate from customer-club sale kinds.
+function kzmReferralEligibleType(string $type): bool {
+    return in_array($type,['BUY_SUB','RENEW_ACCOUNT','RENEW_SCONFIG'],true);
+}
+
 // Called inside the existing payment-claim transaction. Snapshot the configured
 // reward and the actual purchaser's referrer. Never credit on receipt submission.
 function kzmReferralReserve(array $p,array $buyer): void {
-    if (!kzmRKind((string)$p['type']) || (int)$p['price']<=0) return;
+    if (!kzmReferralEligibleType((string)$p['type']) || (int)$p['price']<=0) return;
     $uid=(string)$p['user_id'];
     $inviter=(string)($buyer['refered_by']??'');
     if ($inviter===$uid || !preg_match('/^[1-9][0-9]{0,18}$/D',$inviter)) return;
@@ -1059,6 +1064,12 @@ function kzmReferralSettle(int $id): bool {
         (string)$p['type']!==(string)$r['payment_type'] ||
         (int)$p['price']!==(int)$r['purchase_amount'])
         throw new RuntimeException('Referral payment snapshot mismatch');
+    // Previously reserved add-on rewards must not be credited after this change.
+    // Skip only the referral; allow the successful customer payment to finalize.
+    if (!kzmReferralEligibleType((string)$p['type'])) {
+        $s=kzmSql("UPDATE kzm_referral_rewards SET stage='skipped' WHERE pay_id=? AND stage='pending'",'i',$id);$s->close();
+        return false;
+    }
     $inviter=(string)$r['inviter_id'];$reward=(int)$r['reward_amount'];
     if ($inviter===(string)$r['buyer_id'] || $reward<=0) throw new RuntimeException('Invalid referral ledger entry');
     $ref=kzmRRows('SELECT wallet FROM users WHERE userid=? FOR UPDATE','s',$inviter);
