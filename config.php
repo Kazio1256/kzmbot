@@ -41,6 +41,8 @@ function kzmButtonStyle($button, $buttonValues = []){
     $url = (string)($button['url'] ?? '');
 
     if (preg_match('/^(?:admSvc|rnSvc)/D',$callback) && in_array($button['style']??null,['success','danger','primary'],true)) return $button['style'];
+    // New card-management buttons may opt into the existing color palette.
+    if(str_starts_with($callback,'mc:a:') && in_array($button['style']??null,['success','danger','primary'],true)) return $button['style'];
     // These are table cells and informational buttons, not actions.
     // Do not color a price or a service name as if it were a purchase.
     if ($callback === 'wizwizch') return null;
@@ -177,7 +179,7 @@ function kzmVpnCheckoutBalance($txt,$ci) {
             $r=$s->get_result();$wallet=$r->num_rows===1?(int)$r->fetch_assoc()['wallet']:false;$s->close();
         }
         if ($wallet===false) return $txt;
-        return '💰 موجودی کیف پول: '.number_format($wallet)." تومان\n━━━━━━━━━━━━━━━━━━━━\n\n".$txt;
+        return '💰 موجودی کیف پول: '.number_format($wallet)." تومان\n\n".$txt;
     } catch (Throwable $e) { return $txt; }
 }
 function sendMessage($txt, $key = null, $parse ="MarkDown", $ci= null, $msg = null){
@@ -1110,6 +1112,7 @@ function getGateWaysKeys(){
             ['text'=>(!empty($paymentKeys['holderName'])?$paymentKeys['holderName']:" "),'callback_data'=>"changePaymentKeysholderName"],
             ['text'=>"دارنده حساب",'callback_data'=>"wizwizch"]
         ],
+        [['text'=>$GLOBALS['cardValues']['manage'],'callback_data'=>'mc:a:list']],
         [
             ['text'=>$cartToCartState,'callback_data'=>"changeGateWayscartToCartState"],
             ['text'=>"کارت به کارت",'callback_data'=>"wizwizch"]
@@ -5244,13 +5247,13 @@ function kzmMarzbanUrl($url) {
 function kzmMarzbanResponse($curl,$server,$token,$method='GET',$hasJson=false) {
     curl_setopt_array($curl,[
         CURLOPT_SSL_VERIFYHOST=>2, CURLOPT_SSL_VERIFYPEER=>true,
-        CURLOPT_CONNECTTIMEOUT=>5, CURLOPT_TIMEOUT=>15,
+        CURLOPT_CONNECTTIMEOUT=>8, CURLOPT_TIMEOUT=>($method==='GET'?20:30),
         CURLOPT_FOLLOWLOCATION=>false
     ]);
     // Refresh from the shared cache before use, even if an earlier call
     // provided a token object. Never send an expired/rejected cached bearer.
     $fresh=kzmSharedToken($server);
-    if($fresh===null) { curl_close($curl); return (object)['detail'=>'Marzban login failed','success'=>false]; }
+    if($fresh===null) { curl_close($curl); return (object)['detail'=>'Marzban login failed','success'=>false,'reason'=>'login_failed','http_code'=>0,'curl_errno'=>0]; }
     $apply=function($state) use ($curl,$token,$hasJson) {
         $token->access_token=$state['access_token'];
         $token->expires_at=$state['expires_at'];
@@ -5275,13 +5278,13 @@ function kzmMarzbanResponse($curl,$server,$token,$method='GET',$hasJson=false) {
     }
     curl_close($curl);
     if($error || $raw===false || $status<200 || $status>=300) {
-        error_log('Marzban request failed: HTTP '.$status.' cURL '.$error);
+        error_log('Marzban request failed: HTTP '.$status.' cURL '.$error.' method='.$method.' server='.(int)($server['id']??0));
         $json=is_string($raw)?json_decode($raw):null;
         $detail=$json->detail??'Panel request failed';
-        return (object)['detail'=>$detail,'success'=>false];
+        return (object)['detail'=>$detail,'success'=>false,'reason'=>$error?'curl_error':'http_error','http_code'=>$status,'curl_errno'=>$error];
     }
     $json=json_decode($raw);
-    return is_object($json)||is_array($json)?$json:(object)['detail'=>'Invalid panel response','success'=>false];
+    return is_object($json)||is_array($json)?$json:(object)['detail'=>'Invalid panel response','success'=>false,'reason'=>'invalid_response','http_code'=>$status,'curl_errno'=>0];
 }
 function kzmMarzbanSubscription($url) {
     $path=parse_url((string)$url,PHP_URL_PATH);
@@ -5604,7 +5607,24 @@ function getMarzbanHosts($server_id, $token = null){
     return $response;
 }
 
-function addMarzbanUser($server_id, $remark, $volume, $days, $plan_id, $token = null){
+// Validate a paid creation reply. Recovery GET must carry the unpredictable
+// invoice marker; a direct correlated POST reply may omit note on older panels.
+function kzmMarzbanPaidResult($r,array $expected,bool $requireMarker) {
+    if(!is_object($r) || isset($r->detail) ||
+       (string)($r->username??'')!==(string)$expected['remark'] ||
+       !isset($r->expire,$r->links) || !property_exists($r,'data_limit') ||
+       !is_numeric($r->expire) || (!is_numeric($r->data_limit) && !($r->data_limit===null && (int)$expected['data_limit']===0)) ||
+       (int)$r->expire!==(int)$expected['expire'] ||
+       (int)$r->data_limit!==(int)$expected['data_limit'] ||
+       !is_array($r->links)) return null;
+    if($requireMarker && (!isset($r->note) || !is_string($r->note) || !hash_equals((string)$expected['marker'],$r->note))) return null;
+    if(!$requireMarker && isset($r->note) && $r->note!=='' && $r->note!==$expected['marker']) return null;
+    $sub=kzmMarzbanSubscription($r->subscription_url??'');
+    if($sub===null) return null;
+    return (object)['success'=>true,'sub_link'=>$sub,'vray_links'=>$r->links,'expire'=>(int)$r->expire];
+}
+
+function addMarzbanUser($server_id, $remark, $volume, $days, $plan_id, $token = null, ?array $paid = null){
     global $connection;
 
     // گرفتن اطلاعات سرور
@@ -5639,10 +5659,12 @@ function addMarzbanUser($server_id, $remark, $volume, $days, $plan_id, $token = 
     $postFields = array(
         "inbounds"   => $planInfo['inbounds'],
         "proxies"    => $planInfo['proxies'],
-        "expire"     => time() + (86400 * $days),
-        "data_limit" => $volume * 1073741824,
+        "expire"     => $paid===null ? time() + (86400 * $days) : (int)$paid['expire'],
+        "data_limit" => $paid===null ? $volume * 1073741824 : (int)$paid['data_limit'],
         "username"   => urlencode($remark)
     );
+
+    if($paid!==null) $postFields['note']=$paid['marker'];
 
     $curl = curl_init();
     curl_setopt($curl, CURLOPT_URL, $panel_url . "/api/user");
@@ -5656,6 +5678,19 @@ function addMarzbanUser($server_id, $remark, $volume, $days, $plan_id, $token = 
     curl_setopt($curl, CURLOPT_POSTFIELDS, json_encode($postFields));
 
     $response = kzmMarzbanResponse($curl,$server_info,$token,'POST',true);
+    if($paid!==null){
+        $match=kzmMarzbanPaidResult($response,$paid,false);
+        if($match!==null) return $match;
+        $status=(int)($response->http_code??0);
+        $errno=(int)($response->curl_errno??0);
+        $reason=$response->reason??'unverified_or_incomplete_create';
+        // Do not retry a known rejection (e.g. 409). An HTTP 0, cURL failure,
+        // ambiguous 5xx or malformed successful reply can mean POST applied.
+        $uncertain=$reason!=='login_failed' && ($errno!==0 || $status===0 || $status>=500 || ($status>=200 && $status<300) || $status===408);
+        return (object)['success'=>false,'uncertain'=>$uncertain,'reason'=>$reason,
+            'http_code'=>$status,'curl_errno'=>$errno,'msg'=>'Paid creation response could not be verified'];
+    }
+
 
     if(isset($response->detail) || !isset($response->links)){
         $detail = $response->detail ?? "Unknown error";
@@ -5670,6 +5705,11 @@ function addMarzbanUser($server_id, $remark, $volume, $days, $plan_id, $token = 
     }
     if($subLink===null) return (object)['success'=>false,'msg'=>'User creation result requires review: subscription unavailable'];
     return (object)['success'=>true,'sub_link'=>$subLink,'vray_links'=>$response->links];
+}
+
+function kzmMarzbanMutationFailure($response,$detail,string $reason) {
+    return (object)['success'=>false,'msg'=>is_scalar($detail)?(string)$detail:(json_encode($detail,JSON_UNESCAPED_UNICODE)?:'Panel request failed'),'reason'=>$reason,
+        'http_code'=>(int)($response->http_code??0),'curl_errno'=>(int)($response->curl_errno??0)];
 }
 
 function editMarzbanConfig($server_id, $info, $token = null){
@@ -5689,7 +5729,7 @@ function editMarzbanConfig($server_id, $info, $token = null){
         $token = getMarzbanToken($server_id);
     }
     if(empty($token->access_token)){
-        return (object) ['success'=>false, 'msg'=>$token->detail??'Marzban login failed'];
+        return kzmMarzbanMutationFailure($token,$token->detail??'Marzban login failed','login_failed');
     }
 
     // remark
@@ -5702,7 +5742,7 @@ function editMarzbanConfig($server_id, $info, $token = null){
     $configInfo = getMarzbanUser($server_id, $remark, $token);
     if(!is_object($configInfo) || isset($configInfo->detail) || !isset($configInfo->username)){
         $detail = $configInfo->detail ?? "User not found";
-        return (object) ['success'=>false, 'msg'=> is_object($detail) ? implode("-", (array)$detail) : $detail];
+        return kzmMarzbanMutationFailure($configInfo,$detail,'get_user_failed');
     }
 
     // ✅ اگر کاربر disabled بود، اول active کن
@@ -5733,14 +5773,14 @@ function editMarzbanConfig($server_id, $info, $token = null){
 
         if(!is_object($enableResp) || isset($enableResp->detail) || !isset($enableResp->username)){
             $detail = $enableResp->detail ?? 'Invalid enable response';
-            return (object) ['success'=>false, 'msg' => "Enable failed: " . (is_object($detail) ? implode("-", (array) $detail) : $detail)];
+            return kzmMarzbanMutationFailure($enableResp,$detail,'enable_failed');
         }
 
         // دوباره اطلاعات کاربر رو بگیر که مقادیر دقیق باشه
         $configInfo = getMarzbanUser($server_id, $remark, $token);
         if(!is_object($configInfo) || isset($configInfo->detail) || !isset($configInfo->username)){
             $detail = $configInfo->detail ?? "User not found after enable";
-            return (object) ['success'=>false, 'msg'=> is_object($detail) ? implode("-", (array)$detail) : $detail];
+            return kzmMarzbanMutationFailure($configInfo,$detail,'verify_after_enable_failed');
         }
     }
 
@@ -5793,7 +5833,7 @@ function editMarzbanConfig($server_id, $info, $token = null){
 
     if(!is_object($response) || isset($response->detail) || !isset($response->username)){
         $detail = $response->detail ?? 'Invalid edit response';
-        return (object) ['success'=>false, 'msg' => is_object($detail) ? implode("-", (array) $detail) : $detail];
+        return kzmMarzbanMutationFailure($response,$detail,'edit_failed');
     }
 
     return (object) ['success'=>true,'expire'=>isset($response->expire)?(int)$response->expire:null];
@@ -5817,7 +5857,7 @@ function resetMarzbanTraffic($server_id, $remark, $token = null){
         $token = getMarzbanToken($server_id);
     }
     if(empty($token->access_token)){
-        return (object) ['success'=>false, 'msg'=>$token->detail??'Marzban login failed'];
+        return kzmMarzbanMutationFailure($token,$token->detail??'Marzban login failed','login_failed');
     }
 
     $panel_url .= '/api/user/' . urlencode($remark) . '/reset';
@@ -5833,9 +5873,9 @@ function resetMarzbanTraffic($server_id, $remark, $token = null){
 
     $response = kzmMarzbanResponse($curl,$server_info,$token,'POST',false);
 
-    if(isset($response->detail)){
-        $detail = $response->detail;
-        return (object) ['success'=>false, 'msg' => is_object($detail) ? implode("-", (array) $detail) : $detail];
+    if(!is_object($response) || isset($response->detail) || (isset($response->success) && $response->success===false)){
+        $detail = $response->detail??'Invalid reset response';
+        return kzmMarzbanMutationFailure($response,$detail,'reset_failed');
     }
 
     return (object) ['success'=>true];
