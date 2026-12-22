@@ -118,7 +118,7 @@ $connection->query("CREATE TABLE `orders_list` (
   `rahgozar` int(10) DEFAULT 0,
   `agent_bought` int(1) NOT NULL DEFAULT 0,
   PRIMARY KEY (`id`)
-) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_persian_ci");
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_persian_ci");
 
 
 $connection->query("CREATE TABLE IF NOT EXISTS `pays` (
@@ -180,7 +180,7 @@ $connection->query("CREATE TABLE `server_info` (
   `active` int(11) NOT NULL DEFAULT 0,
   `state` int(255) NOT NULL DEFAULT 1,
   PRIMARY KEY (`id`)
-) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_persian_ci");
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_persian_ci");
 
 
 
@@ -212,7 +212,7 @@ $connection->query("CREATE TABLE `server_plans` (
   `custom_port` int(255) NOT NULL DEFAULT 0,
   `custom_sni` varchar(500)  CHARACTER SET utf8mb4 COLLATE utf8mb4_persian_ci DEFAULT NULL,
   PRIMARY KEY (`id`)
-) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_persian_ci");
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_persian_ci");
 
 
 $connection->query("CREATE TABLE `setting` (
