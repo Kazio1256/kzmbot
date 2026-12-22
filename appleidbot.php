@@ -82,7 +82,7 @@ function kzmAppleBalance(?string $uid=null): string {
 }
 function kzmAppleShow(string $message,array $rows,bool $edit=true): void {
     global $message_id,$update;
-    $txt=kzmAppleBalance()."\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n".$message;
+    $txt=kzmAppleBalance()."\n\n".$message;
     $keys=kzmAppleKeys($rows);
     if ($edit && isset($update->callback_query)) {
         $res=editText($message_id,$txt,$keys,null);
@@ -279,9 +279,9 @@ function kzmAppleNotifyManagers(array $p,string $title): bool {
     global $admin;
     $u=kzmRRows('SELECT name,username,phone,wallet FROM users WHERE userid=?','s',(string)$p['user_id'])[0]??[];
     $method=$p['state']==='paid_with_wallet'?'کیف پول':($p['state']==='approved'?'کارت‌به‌کارت':($p['state']==='declined'?'کارت‌به‌کارت (رد شده)':'در انتظار تأیید'));
-    $userDetails="\n👤 نام: ".($u['name']??'')."\n🆔 آیدی عددی: ".$p['user_id'].
+    $userDetails="\n👤 نام: <b>".kzmREscape(kzmRDisplayName($u['name']??'',80))."</b>".kzmREscape("\n🆔 آیدی عددی: ".$p['user_id'].
         "\n🔗 نام کاربری: ".($u['username']??'')."\n📱 تماس: ".($u['phone']??'')."\n💳 روش: ".$method.
-        "\n👛 موجودی فعلی: ".kzmRMoney((int)($u['wallet']??0))."\n🕒 زمان ایران: ".(new DateTimeImmutable('now',new DateTimeZone('Asia/Tehran')))->format('Y-m-d H:i:s');
+        "\n👛 موجودی فعلی: ".kzmRMoney((int)($u['wallet']??0))."\n🕒 زمان ایران: ".(new DateTimeImmutable('now',new DateTimeZone('Asia/Tehran')))->format('Y-m-d H:i:s'));
 
     // Only the configured receipt support admin receives the actionable order.
     // Never use the owner as a fallback destination for a receipt or order.
@@ -289,15 +289,15 @@ function kzmAppleNotifyManagers(array $p,string $title): bool {
     if ($support!==null) {
         try {
             $keys=kzmAppleKeys([kzmAppleKey('📦 مشاهده سفارش','kzmApple:manage:'.$p['hash_id']),[['text'=>'مشاهده مشتری','url'=>'tg://user?id='.$p['user_id']]]]);
-            $sent=sendMessage($title."\n━━━━━━━━━━━━━━━━━━━━\n".kzmAppleOrderText($p,true).$userDetails,$keys,null,$support);
+            $sent=sendMessage(kzmREscape($title."\n\n".kzmAppleOrderText($p,true)).$userDetails,$keys,'HTML',$support);
             $supportOk=!empty($sent->ok);
         } catch (Throwable $ignored) {}
     }
     // Owner gets a plain status/financial report, without action buttons,
     // email, delivery link or attached receipt.
-    $report=$title."\n━━━━━━━━━━━━━━━━━━━━\n".kzmAppleOrderText($p,false).$userDetails.
+    $report=kzmREscape($title."\n\n".kzmAppleOrderText($p,false)).$userDetails.
         "\n📨 ارسال اعلان به ادمین پشتیبان: ".($supportOk?'موفق':'ناموفق؛ سفارش در بخش مدیریت محفوظ است');
-    $res=sendMessage($report,null,null,(string)$admin);
+    $res=sendMessage($report,null,'HTML',(string)$admin);
     return !empty($res->ok);
 }
 function kzmAppleAfterPaid(string $hash): void {
@@ -325,19 +325,19 @@ function kzmApplePay(string $hash,string $method): void {
     kzmAppleAfterPaid($hash);
 }
 
-function kzmAppleCardPrompt(array $p): void {
+function kzmAppleCardPrompt(array $p,?string $cardId=null): void {
     global $paymentKeys,$botState;
     kzmAppleRequireSale();
     if($p['state']!=='pending'||($botState['cartToCartState']??'')!=='on')throw new DomainException('این سفارش با کارت به کارت قابل پرداخت نیست.');
-    $card=trim((string)($paymentKeys['bankAccount']??''));
-    $holder=trim((string)($paymentKeys['holderName']??''));
+    $selected=kzmCardSelection($cardId);
+    $card=$selected['number']??'';
+    $holder=$selected['holder']??'';
     if(!preg_match('/^[0-9 -]{16,24}$/D',$card) || strlen(preg_replace('/\D/','',$card))!==16 || $holder==='')throw new DomainException('اطلاعات کارت در تنظیمات مدیریت تکمیل نشده است.');
     setUser('kzmAppleReceipt:'.$p['hash_id']);
-    kzmAppleShow(kzmAppleOrderText($p)."\n\n💳 شماره کارت: ".$card."\n👤 به نام: ".$holder.
-        "\n\nمبلغ دقیق فاکتور را واریز کرده و تصویر رسید را ارسال کنید. رسید توسط مدیر بررسی می‌شود.",[
+    kzmAppleShow(kzmAppleOrderText($p)."\n\n".kzmCardText('apple_instruction',['{number}'=>$card,'{holder}'=>$holder]),array_merge([
         kzmAppleKey('❌ لغو سفارش','kzmApple:cancel:'.$p['hash_id'],'danger'),
         kzmAppleKey('🔙 روش پرداخت','kzmApple:detail:'.$p['hash_id'],'danger')
-    ]);
+    ],kzmCardOtherRows('kzmAppleReceipt:'.$p['hash_id'])));
 }
 function kzmAppleReceiptKeys(string $hash): string {return kzmAppleKeys([
     kzmAppleKey('✅ تأیید پرداخت (پس از بررسی بانک)','kzmApple:approve:'.$hash,'success'),
