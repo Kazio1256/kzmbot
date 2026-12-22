@@ -1,4 +1,15 @@
 <?php
+// Old gateway endpoints are retired, even if a stale deployment still contains them.
+$kzmEntry=realpath((string)($_SERVER['SCRIPT_FILENAME']??''));
+if($kzmEntry!==false&&(
+    dirname($kzmEntry)===__DIR__.'/pay' ||
+    $kzmEntry===__DIR__.'/settings/tronChecker.php'
+)){
+    http_response_code(410);
+    exit('Payment method removed.');
+}
+unset($kzmEntry);
+
 include_once __DIR__."/settings/values.php";
 include_once __DIR__.'/settings/jdf.php';
 include_once __DIR__.'/baseInfo.php';
@@ -63,11 +74,10 @@ function kzmButtonStyle($button, $buttonValues = []){
         preg_match('/^(?:rnSvc(?:Cat|Plan)|admSvc(?:Renew|Cat|Plan|Volume|Day)|buy|select(?:Server|Category|Plan|CustomPlan|CustomePlan)[0-9]|selectPlanDayIncrease|freeTrial|orderDetails[0-9]|increaseWalletWithCartToCart|pay|sendReceipt|havePaied|approve|accept|accCustom|agencyApprove|renewAccount|sConfigRenew|increaseAVolume|increaseADay|increaseVolumePlan|haveJoined|yesSend2All|addNew|save)/i', $callback) ||
         kzmButtonHasLabel($label, [
             'buy_subscriptions', 'my_subscriptions', 'agent_one_buy', 'sharj',
-            'cart_to_cart', 'pay_with_wallet', 'now_payment_gateway', 'zarinpal_gateway',
-            'nextpay_gateway', 'weswap_gateway', 'tron_gateway', 'approve', 'approved',
+            'cart_to_cart', 'pay_with_wallet', 'approve', 'approved',
             'renew_config', 'increase_config_volume', 'increase_config_days', 'enable_config'
         ], $buttonValues) ||
-        ($url !== '' && (strpos($url, 'pay/?') !== false || strpos($url, 'changeto.technology/quick?') !== false)) ||
+
         preg_match('/^(?:[^\p{L}\p{N}]*)(?:ارسال(?: تصویر| عکس)? رسید|فرستادن رسید|ارسال فیش|شارژ کیف پول|خرید اکانت جدید|اکانت های من|اکانتهای من|پرداخت کردم|ت[اأ]یید رسید)/u', $label)) {
         return 'success';
     }
@@ -277,6 +287,23 @@ function ip_in_range($ip, $range){
     return (($ip_decimal & $netmask_decimal) == ($range_decimal & $netmask_decimal));
 }
 
+// Read both request-level settings with one indexed lookup.
+$paymentKeys=[]; $botState=[]; $kzmRewardSchemaReady=false;
+if(!defined('KZM_REWARD_CONFIG_V2')) define('KZM_REWARD_CONFIG_V2',true);
+$stmt=$connection->prepare("SELECT type,value FROM setting WHERE type IN ('PAYMENT_KEYS','BOT_STATES','KZM_REWARD_SCHEMA_V2') ORDER BY id ASC");
+$stmt->execute(); $settingsResult=$stmt->get_result();
+while($settingRow=$settingsResult->fetch_assoc()){
+    if($settingRow['type']==='KZM_REWARD_SCHEMA_V2'){if((string)$settingRow['value']==='1')$kzmRewardSchemaReady=true;continue;}
+    $decoded=json_decode($settingRow['value'],true);
+    if(!is_array($decoded)) continue;
+    if($settingRow['type']==='PAYMENT_KEYS') $paymentKeys=$decoded;
+    elseif($settingRow['type']==='BOT_STATES') $botState=$decoded;
+}
+$stmt->close();
+
+// Non-webhook consumers load settings and helpers only.
+if (!defined('KZM_WEBHOOK_ENTRY')) return;
+
 // The broadcast cron needs only DB/settings includes and API helpers, not
 // a webhook update, user session, or channel-membership request.
 if (defined('KZM_BROADCAST_CRON') && KZM_BROADCAST_CRON === true) return;
@@ -325,20 +352,6 @@ $uinfo = $stmt->get_result();
 $userInfo = $uinfo->fetch_assoc();
 $stmt->close();
  
-// Read both request-level settings with one indexed lookup.
-$paymentKeys=[]; $botState=[]; $kzmRewardSchemaReady=false;
-if(!defined('KZM_REWARD_CONFIG_V2')) define('KZM_REWARD_CONFIG_V2',true);
-$stmt=$connection->prepare("SELECT type,value FROM setting WHERE type IN ('PAYMENT_KEYS','BOT_STATES','KZM_REWARD_SCHEMA_V2')");
-$stmt->execute(); $settingsResult=$stmt->get_result();
-while($settingRow=$settingsResult->fetch_assoc()){
-    if($settingRow['type']==='KZM_REWARD_SCHEMA_V2'){if((string)$settingRow['value']==='1')$kzmRewardSchemaReady=true;continue;}
-    $decoded=json_decode($settingRow['value'],true);
-    if(!is_array($decoded)) continue;
-    if($settingRow['type']==='PAYMENT_KEYS') $paymentKeys=$decoded;
-    elseif($settingRow['type']==='BOT_STATES') $botState=$decoded;
-}
-$stmt->close();
-
 // KZM: configured owner and database administrators have equal management rights.
 // Receipt-only support is a separate role; never replace the configured owner ID.
 function kzmIsManager(){
@@ -508,22 +521,76 @@ function getAdminKeys(){
     
 }
 
-function setSettings($field, $value){
-    global $connection, $botState;
-    $botState[$field]= $value;
-    
-    $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'BOT_STATES'");
-    $stmt->execute();
-    $isExists = $stmt->get_result();
-    $stmt->close();
-    if($isExists->num_rows>0) $query = "UPDATE `setting` SET `value` = ? WHERE `type` = 'BOT_STATES'";
-    else $query = "INSERT INTO `setting` (`type`, `value`) VALUES ('BOT_STATES', ?)";
-    $newData = json_encode($botState);
-    
-    $stmt = $connection->prepare($query);
-    $stmt->bind_param("s", $newData);
-    $stmt->execute();
-    $stmt->close();
+// Additive, lazy schema checks. Existing unused payment fields are untouched.
+function kzmSchemaColumnExists($table,$column){
+    global $connection;
+    $s=$connection->prepare('SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=? LIMIT 1');
+    $s->bind_param('ss',$table,$column);$s->execute();
+    $exists=$s->get_result()->num_rows>0;$s->close();
+    return $exists;
+}
+function kzmSchemaTableExists($table){
+    global $connection;
+    $s=$connection->prepare('SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? LIMIT 1');
+    $s->bind_param('s',$table);$s->execute();
+    $exists=$s->get_result()->num_rows>0;$s->close();
+    return $exists;
+}
+function kzmSchemaWithLock($name,$callback){
+    global $connection;
+    $lock='kzm_schema_'.substr(hash('sha256',(string)($GLOBALS['dbName']??'').'|'.$name),0,48);
+    $s=$connection->prepare('SELECT GET_LOCK(?,5)');
+    $s->bind_param('s',$lock);$s->execute();$ok=(int)($s->get_result()->fetch_row()[0]??0);$s->close();
+    if($ok!==1)throw new RuntimeException('Schema initialization busy; try again');
+    try{return $callback();}
+    finally{
+        $s=$connection->prepare('SELECT RELEASE_LOCK(?)');
+        $s->bind_param('s',$lock);$s->execute();$s->close();
+    }
+}
+function kzmEnsureReceiptTime(){
+    global $connection;
+    if(kzmSchemaColumnExists('pays','receipt_sent_at'))return;
+    kzmSchemaWithLock('receipt_time',function()use($connection){
+        if(!kzmSchemaColumnExists('pays','receipt_sent_at')){
+            if(!$connection->query("ALTER TABLE pays ADD receipt_sent_at BIGINT UNSIGNED NULL DEFAULT NULL AFTER request_date"))throw new RuntimeException('Receipt timestamp schema initialization failed');
+        }
+    });
+}
+function kzmEnsureGiftQueue(){
+    global $connection;
+    kzmSchemaWithLock('gift_queue',function()use($connection){
+        if(!kzmSchemaColumnExists('gift_list','kzm_ready')&&!$connection->query("ALTER TABLE gift_list ADD kzm_ready TINYINT NOT NULL DEFAULT 0"))throw new RuntimeException('Gift queue initialization failed');
+        if(!kzmSchemaColumnExists('gift_list','kzm_max_order_id')&&!$connection->query("ALTER TABLE gift_list ADD kzm_max_order_id BIGINT UNSIGNED NOT NULL DEFAULT 0"))throw new RuntimeException('Gift cursor initialization failed');
+        if(!kzmSchemaTableExists('kzm_gift_attempt')&&!$connection->query("CREATE TABLE IF NOT EXISTS kzm_gift_attempt (job_id BIGINT NOT NULL,order_id BIGINT NOT NULL,status VARCHAR(20) NOT NULL,updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,PRIMARY KEY(job_id,order_id)) ENGINE=InnoDB"))throw new RuntimeException('Gift attempt schema initialization failed');
+    });
+}
+function kzmWriteSettingField($type,$field,$value){
+    global $connection;
+    if(!in_array($type,['BOT_STATES','PAYMENT_KEYS'],true)) throw new InvalidArgumentException('Invalid settings document');
+    if($type==='PAYMENT_KEYS'&&!in_array($field,['bankAccount','holderName'],true)) throw new InvalidArgumentException('Invalid card setting');
+    $lock='kzm_setting_'.substr(hash('sha256',(string)($GLOBALS['dbName']??'').'|'.$type),0,48);
+    $stmt=$connection->prepare('SELECT GET_LOCK(?,5)');
+    $stmt->bind_param('s',$lock);$stmt->execute();$ok=(int)($stmt->get_result()->fetch_row()[0]??0);$stmt->close();
+    if($ok!==1)throw new RuntimeException('Settings busy; try again');
+    try{
+        $stmt=$connection->prepare('SELECT value FROM setting WHERE type=? ORDER BY id DESC LIMIT 1');
+        $stmt->bind_param('s',$type);$stmt->execute();$row=$stmt->get_result()->fetch_assoc();$stmt->close();
+        $new=$row?json_decode($row['value'],true,512,JSON_THROW_ON_ERROR):[];
+        if(!is_array($new))throw new RuntimeException('Invalid stored settings');
+        $new[$field]=$value;
+        $json=json_encode($new,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR);
+        $stmt=$connection->prepare($row?'UPDATE setting SET value=? WHERE type=?':'INSERT INTO setting(value,type) VALUES(?,?)');
+        $stmt->bind_param('ss',$json,$type);$stmt->execute();$stmt->close();
+        return $new;
+    }finally{
+        $stmt=$connection->prepare('SELECT RELEASE_LOCK(?)');
+        $stmt->bind_param('s',$lock);$stmt->execute();$stmt->close();
+    }
+}
+function setSettings($field,$value){
+    global $botState;
+    $botState=kzmWriteSettingField('BOT_STATES',$field,$value);
 }
 function getRejectedAgentList(){
     global $connection, $mainValues, $buttonValues;
@@ -725,48 +792,6 @@ function getAgentDiscounts($agentId){
     else $keys[] = [['text' => "افزودن تخفیف سرور", 'callback_data' => "addDiscountServerAgent" . $agentId]];
     $keys[] = [['text' => $buttonValues['back_button'], 'callback_data' => "agentsList"]];
     return json_encode(['inline_keyboard'=>$keys]);
-}
-function NOWPayments($method, $endpoint, $datas = []){
-    global $paymentKeys;
-
-    $base_url = 'https://api.nowpayments.io/v1/';
-
-    $ch = curl_init();
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, 1);
-    curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
-
-    switch ($method) {
-        case 'GET':
-            curl_setopt($ch, CURLOPT_HTTPHEADER, ['X-API-KEY: ' . $paymentKeys['nowpayment']]);
-            if(!empty($datas)) {
-                if(is_array($datas)) {
-                    $parameters = http_build_query($datas);
-                    curl_setopt($ch, CURLOPT_URL, $base_url . $endpoint . '?' . $parameters);
-                } else {
-                    if($endpoint == 'payment') curl_setopt($ch, CURLOPT_URL,$base_url . $endpoint . '/' . $datas);
-                }
-            } else {
-                curl_setopt($ch, CURLOPT_URL, $base_url . $endpoint);
-            }
-            break;
-
-        case 'POST':
-            $datas = json_encode($datas);
-            curl_setopt($ch, CURLOPT_HTTPHEADER, ['X-API-KEY: ' . $paymentKeys['nowpayment'], 'Content-Type: application/json']);
-            curl_setopt($ch, CURLOPT_POST, true);
-            curl_setopt($ch, CURLOPT_POSTFIELDS, $datas);
-            curl_setopt($ch, CURLOPT_URL, $base_url . $endpoint);
-            break;
-
-        default:
-            break;
-    }
-
-    $res = curl_exec($ch);
-    
-    if(curl_error($ch)) var_dump(curl_error($ch));
-    else return json_decode($res);
 }
 function getServerConfigKeys($serverId,$offset = 0){
     global $connection, $mainValues, $buttonValues;
@@ -991,7 +1016,7 @@ function getCategoriesKeys($offset = 0){
 function getGateWaysKeys(){
     global $connection, $mainValues, $buttonValues;
     
-    $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'BOT_STATES'");
+    $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'BOT_STATES' ORDER BY id DESC LIMIT 1");
     $stmt->execute();
     $botState = $stmt->get_result()->fetch_assoc()['value'];
     if(!is_null($botState)) $botState = json_decode($botState,true);
@@ -1001,17 +1026,17 @@ function getGateWaysKeys(){
     $cartToCartState = $botState['cartToCartState']=="on"?$buttonValues['on']:$buttonValues['off'];
     $walletState = $botState['walletState']=="on"?$buttonValues['on']:$buttonValues['off'];
     $sellState = $botState['sellState']=="on"?$buttonValues['on']:$buttonValues['off'];
-    $weSwapState = $botState['weSwapState']=="on"?$buttonValues['on']:$buttonValues['off'];
+
     $robotState = $botState['botState']=="on"?$buttonValues['on']:$buttonValues['off'];
-    $nowPaymentWallet = $botState['nowPaymentWallet']=="on"?$buttonValues['on']:$buttonValues['off'];
-    $nowPaymentOther = $botState['nowPaymentOther']=="on"?$buttonValues['on']:$buttonValues['off'];
-    $tronWallet = $botState['tronWallet']=="on"?$buttonValues['on']:$buttonValues['off'];
-    $zarinpal = $botState['zarinpal']=="on"?$buttonValues['on']:$buttonValues['off'];
-    $nextpay = $botState['nextpay']=="on"?$buttonValues['on']:$buttonValues['off'];
+
+
+
+
+
     $rewaredChannel = $botState['rewardChannel']??" ";
     $lockChannel = $botState['lockChannel']??" ";
 
-    $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'PAYMENT_KEYS'");
+    $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'PAYMENT_KEYS' ORDER BY id DESC LIMIT 1");
     $stmt->execute();
     $paymentKeys = $stmt->get_result()->fetch_assoc()['value'];
     if(!is_null($paymentKeys)) $paymentKeys = json_decode($paymentKeys,true);
@@ -1027,48 +1052,8 @@ function getGateWaysKeys(){
             ['text'=>"دارنده حساب",'callback_data'=>"wizwizch"]
         ],
         [
-            ['text'=>(!empty($paymentKeys['nowpayment'])?$paymentKeys['nowpayment']:" "),'callback_data'=>"changePaymentKeysnowpayment"],
-            ['text'=>"کد درگاه nowPayment",'callback_data'=>"wizwizch"]
-        ],
-        [
-            ['text'=>(!empty($paymentKeys['zarinpal'])?$paymentKeys['zarinpal']:" "),'callback_data'=>"changePaymentKeyszarinpal"],
-            ['text'=>"کد درگاه زرین پال",'callback_data'=>"wizwizch"]
-        ],
-        [
-            ['text'=>(!empty($paymentKeys['nextpay'])?$paymentKeys['nextpay']:" "),'callback_data'=>"changePaymentKeysnextpay"],
-            ['text'=>"کد درگاه نکست پی",'callback_data'=>"wizwizch"]
-        ],
-        [
-            ['text'=>(!empty($paymentKeys['tronwallet'])?$paymentKeys['tronwallet']:" "),'callback_data'=>"changePaymentKeystronwallet"],
-            ['text'=>"آدرس والت ترون",'callback_data'=>"wizwizch"]
-        ],
-        [
-            ['text'=>$weSwapState,'callback_data'=>"changeGateWaysweSwapState"],
-            ['text'=>"درگاه وی سواپ",'callback_data'=>"wizwizch"]
-        ],
-        [
             ['text'=>$cartToCartState,'callback_data'=>"changeGateWayscartToCartState"],
             ['text'=>"کارت به کارت",'callback_data'=>"wizwizch"]
-        ],
-        [
-            ['text'=>$nextpay,'callback_data'=>"changeGateWaysnextpay"],
-            ['text'=>"درگاه نکست پی",'callback_data'=>"wizwizch"]
-        ],
-        [
-            ['text'=>$zarinpal,'callback_data'=>"changeGateWayszarinpal"],
-            ['text'=>"درگاه زرین پال",'callback_data'=>"wizwizch"]
-        ],
-        [
-            ['text'=>$nowPaymentWallet,'callback_data'=>"changeGateWaysnowPaymentWallet"],
-            ['text'=>"درگاه NowPayment کیف پول",'callback_data'=>"wizwizch"]
-        ],
-        [
-            ['text'=>$nowPaymentOther,'callback_data'=>"changeGateWaysnowPaymentOther"],
-            ['text'=>"درگاه NowPayment سایر",'callback_data'=>"wizwizch"]
-        ],
-        [
-            ['text'=>$tronWallet,'callback_data'=>"changeGateWaystronWallet"],
-            ['text'=>"درگاه ترون",'callback_data'=>"wizwizch"]
         ],
         [
             ['text'=>$walletState,'callback_data'=>"changeGateWayswalletState"],
@@ -1089,7 +1074,7 @@ function getGateWaysKeys(){
 function getBotSettingKeys(){
     global $connection, $mainValues, $buttonValues;
     
-    $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'BOT_STATES'");
+    $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'BOT_STATES' ORDER BY id DESC LIMIT 1");
     $stmt->execute();
     $botState = $stmt->get_result()->fetch_assoc()['value'];
     if(!is_null($botState)) $botState = json_decode($botState,true);
@@ -1133,7 +1118,7 @@ function getBotSettingKeys(){
             break;
     }
     
-    $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'PAYMENT_KEYS'");
+    $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'PAYMENT_KEYS' ORDER BY id DESC LIMIT 1");
     $stmt->execute();
     $paymentKeys = $stmt->get_result()->fetch_assoc()['value'];
     if(!is_null($paymentKeys)) $paymentKeys = json_decode($paymentKeys,true);
@@ -5394,7 +5379,58 @@ function getMarzbanToken($server_id){
     return $state===null?(object)['detail'=>'Marzban login failed','success'=>false]:(object)$state;
 }
 
-function getMarzbanJson($server_id, $token = null){
+function kzmConfigCredential($input){
+    if(!is_string($input))return null;
+    $input=trim($input);
+    if(strlen($input)>8192)return null;
+    if(stripos($input,'vmess://')===0){
+        $raw=base64_decode(strtr(substr($input,8),'-_','+/'),true);
+        $v=$raw===false?null:json_decode($raw,true);
+        $input=is_array($v)?($v['id']??''):'';
+    }elseif(preg_match('~^(?:vless|trojan)://([^@]+)@~i',$input,$m)){
+        $input=rawurldecode($m[1]);
+    }elseif(!preg_match('/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iD',$input)){
+        return null;
+    }
+    return is_string($input)&&strlen($input)>=16&&strlen($input)<=512?$input:null;
+}
+function kzmMarzbanCredentialMatches($user,$credential){
+    if(!is_object($user)||empty($user->username)||isset($user->detail))return false;
+    foreach((array)($user->links??[]) as $link){
+        $candidate=kzmConfigCredential($link);
+        if($candidate!==null && (hash_equals($candidate,$credential) ||
+            (preg_match('/^[0-9a-f-]{36}$/iD',$candidate)&&strcasecmp($candidate,$credential)===0)))return true;
+    }
+    return false;
+}
+function kzmFindMarzbanCredential($serverId,$credential){
+    global $connection;
+    // Fast path: exact stored credential (including VMess UUID decoded below if needed).
+    $stmt=$connection->prepare("SELECT remark,link,uuid FROM orders_list WHERE server_id=? AND (uuid=? OR INSTR(link,?)>0 OR INSTR(link,'vmess:')>0) ORDER BY id DESC");
+    $stmt->bind_param('iss',$serverId,$credential,$credential);$stmt->execute();$rows=$stmt->get_result();$stmt->close();
+    while($row=$rows->fetch_assoc()){
+        $matched=hash_equals((string)$row['uuid'],$credential);
+        foreach((array)json_decode($row['link'],true) as $link){
+            $c=kzmConfigCredential($link);
+            if($c!==null&&hash_equals($c,$credential)){$matched=true;break;}
+        }
+        if(!$matched)continue;
+        $live=getMarzbanUser($serverId,$row['remark']);
+        if(kzmMarzbanCredentialMatches($live,$credential))return $live;
+    }
+    // Handles configurations created or changed outside the bot. Bounded pages.
+    $token=getMarzbanToken($serverId);
+    if(empty($token->access_token))return null;
+    $deadline=microtime(true)+12;
+    for($offset=0;$offset<5000&&microtime(true)<$deadline;$offset+=100){
+        $page=getMarzbanJson($serverId,$token,$offset,100);
+        if(!is_array($page->users??null))return null;
+        foreach($page->users as $user)if(kzmMarzbanCredentialMatches($user,$credential))return $user;
+        if(count($page->users)<100 || (isset($page->total)&&$offset+100>=(int)$page->total))break;
+    }
+    return null;
+}
+function getMarzbanJson($server_id, $token = null, $offset = null, $limit = null){
     global $connection;
 
     $stmt = $connection->prepare("SELECT * FROM server_config WHERE id=?");
@@ -5410,6 +5446,7 @@ function getMarzbanJson($server_id, $token = null){
     if(empty($token->access_token)) return (object) ['success'=>false,'msg'=>$token->detail];
 
     $panel_url .= '/api/users';
+    if($offset!==null && $limit!==null)$panel_url.='?'.http_build_query(['offset'=>(int)$offset,'limit'=>(int)$limit]);
     $curl = curl_init();
     curl_setopt_array($curl, [
         CURLOPT_URL => $panel_url,
@@ -5660,7 +5697,7 @@ function editMarzbanConfig($server_id, $info, $token = null){
 
     // محاسبه حجم
     if(isset($info['plus_volume'])){
-        $volume += (int)$info['plus_volume'] * 1073741824;
+        $volume += (int)round((float)$info['plus_volume'] * 1073741824);
     } elseif(isset($info['volume'])){
         $volume = (int)$info['volume'] * 1073741824;
 
@@ -5699,7 +5736,7 @@ function editMarzbanConfig($server_id, $info, $token = null){
         return (object) ['success'=>false, 'msg' => is_object($detail) ? implode("-", (array) $detail) : $detail];
     }
 
-    return (object) ['success'=>true];
+    return (object) ['success'=>true,'expire'=>isset($response->expire)?(int)$response->expire:null];
 }
 
 
