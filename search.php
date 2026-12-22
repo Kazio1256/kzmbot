@@ -1,35 +1,18 @@
 <?php
+header("Cache-Control: no-store, private");
+header("Referrer-Policy: no-referrer");
 if(!file_exists("baseInfo.php") || !file_exists("config.php")){
     form("فایل های مورد نیاز یافت نشد");
     exit();
 }
 
-require "baseInfo.php";
-require "config.php";
-include "jdf.php";
+require_once __DIR__."/config.php";
 
 
 if(isset($_REQUEST['id'])){
-    $config_link = $_REQUEST['id'];
-
-    if(preg_match('/^vmess:\/\/(.*)/',$config_link,$match)){
-        $jsonDecode = json_decode(base64_decode($match[1]),true);
-        $connectionLink = $config_link;
-        $marzbanText = $match[1];
-        $config_link = $jsonDecode['id'];
-    }elseif(preg_match('/^vless:\/\/(.*?)\@/',$config_link,$match)){
-        $connectionLink = $config_link;
-        $marzbanText = $config_link = $match[1];
-    }elseif(preg_match('/^trojan:\/\/(.*?)\@/',$config_link,$match)){
-        $connectionLink = $config_link;
-        $marzbanText = $config_link = $match[1];
-    }elseif(!preg_match('/[a-f0-9]{8}\-[a-f0-9]{4}\-4[a-f0-9]{3}\-(8|9|a|b)[a-f0-9]{3}\-[a-f0-9]{12}/', $config_link)
-        && !(preg_match('/^[a-zA-Z0-9]{5,15}/',$config_link))){
-        form("متن وارد شده معتبر نمی باشد");
-        exit();
-    }
-    $config_link = htmlspecialchars(stripslashes(trim($config_link)));
-
+    if(!is_string($_REQUEST['id'])){form("متن وارد شده معتبر نمی باشد");exit;}
+    $config_link=kzmConfigCredential($_REQUEST['id']);
+    if($config_link===null){form("متن وارد شده معتبر نمی باشد");exit;}
     $stmt = $connection->prepare("SELECT * FROM `server_config`");
     $stmt->execute();
     $serversList = $stmt->get_result();
@@ -41,23 +24,20 @@ if(isset($_REQUEST['id'])){
         $serverType = $row['type'];
         
         if($serverType == "marzban"){
-            $usersList = getMarzbanJson($serverId)->users;
-            if(strstr(json_encode($usersList, JSON_UNESCAPED_UNICODE), $marzbanText) && !empty($marzbanText)){
-                $found = true;
-                $isMarzban = true;
-                
-                foreach($usersList as $key => $config){
-                    if(strstr(json_encode($config->links, JSON_UNESCAPED_UNICODE), $marzbanText)){
-                	    $remark = $config->username;
-                        $total = $config->data_limit!=0?sumerize($config->data_limit):"نامحدود";
-                        $totalUsed = sumerize($config->used_traffic);
+            $config=kzmFindMarzbanCredential($serverId,$config_link);
+            if($config!==null){
+                $found=true;$isMarzban=true;
+                $remark=$config->username;
+                $upload=0;$download=(int)($config->used_traffic??0)/1073741824;
+                        $total = $config->data_limit!=0?round($config->data_limit/1073741824,2):"نامحدود";
+                        $totalUsed = $config->used_traffic/1073741824;
                         $state = $config->status == "active"?$buttonValues['active']:$buttonValues['deactive'];
                         $expiryTime = $config->expire != 0?jdate("Y-m-d H:i:s",$config->expire):"نامحدود";
                         $leftMb = $config->data_limit!=0?$config->data_limit - $config->used_traffic:"نامحدود";
                         
                         if(is_numeric($leftMb)){
                             if($leftMb<0) $leftMb = 0;
-                            else $leftMb = sumerize($leftMb);
+                            else $leftMb = $leftMb/1073741824;
                         }
                         
                         $expiryDay = $config->expire != 0?
@@ -68,9 +48,6 @@ if(isset($_REQUEST['id'])){
                         if(is_numeric($expiryDay)){
                             if($expiryDay<0) $expiryDay = 0;
                         }
-                        break;
-                    }
-                }
                 break;
             }
         }else{
@@ -217,7 +194,7 @@ if(isset($_REQUEST['id'])){
         }
     }
     if(!$found){
-        form("اطلاعات وارد شده اشتباه می باشد",$cancelKey);
+        form("اطلاعات وارد شده اشتباه می باشد");
     }else{
         showForm("configInfo");
     }
@@ -243,15 +220,15 @@ function showForm($type){
     </head>
     <body style="background: <?php if(!isset($state)) echo "#f7f0f5"; elseif($state) echo "#f7f0f5"; elseif(!$state) echo "#FF5733";?>;">
     <?php if ($type=="configInfo"){
-        $download = $download != 0 && $total != "نامحدود"? round(100 * $download / $total,2):0;
-        $upload = $upload != 0 && $total != "نامحدود"? round(100 * $upload / $total,2):0;
-        $leftMb = $leftMb != "نامحدود" && $total != "نامحدود"?round(100 * $leftMb / $total,2):"100";
-        $totalUsed = $totalUsed != "نامحدود" && $total != "نامحدود"?round(100 * $totalUsed / $total,2):"100";
+        $download = $download != 0 && is_numeric($total) && $total>0? round(100 * $download / $total,2):0;
+        $upload = $upload != 0 && is_numeric($total) && $total>0? round(100 * $upload / $total,2):0;
+        $leftMb = $leftMb != "نامحدود" && is_numeric($total) && $total>0?round(100 * $leftMb / $total,2):"100";
+        $totalUsed = $totalUsed != "نامحدود" && is_numeric($total) && $total>0?round(100 * $totalUsed / $total,2):"100";
         ?>
         <div class="container" style="">
             <form id="contact" class="contactw">
                 <br>
-                <p style="font-size:24px;font-weight: bold;color:#1d3557;font-family:iransans !important;"> 🔋نام کانفیگ : <?php echo $remark;?> </p>
+                <p style="font-size:24px;font-weight: bold;color:#1d3557;font-family:iransans !important;"> 🔋نام کانفیگ : <?php echo htmlspecialchars((string)$remark,ENT_QUOTES|ENT_SUBSTITUTE,"UTF-8");?> </p>
                 <p style="font-size:18px;font-weight: bold;color:#1d3557;margin-top:15px;"> وضعیت: <?php echo $state;?> </p>
 
                 <br>
