@@ -45,9 +45,33 @@ cp -- "$target/baseInfo.php" "$next/baseInfo.php"
 php -l "$next/baseInfo.php" >/dev/null
 db=$(php -r 'require $argv[1]; if(!isset($dbName)||!preg_match("/^[A-Za-z0-9_]+$/D",$dbName))exit(1); echo $dbName;' "$next/baseInfo.php")
 [[ -n "$db" ]] || exit 1
-# Ubuntu MySQL default root socket authentication. Never pass the bot password on the command line.
-mysql --batch --skip-column-names "$db" -e 'SELECT 1' >/dev/null
-mysql --batch --skip-column-names "$db" -e "SELECT COUNT(*) FROM pays WHERE state IN ('processing','sending_receipt')" | grep -qx '0' || { echo "An invoice is in progress; wait for resolution."; exit 1; }
+# Reuse the installed bot database account, including legacy WizWiz installations
+# whose MySQL root account requires a password. Credentials stay in the private
+# staging directory (umask 077); no password is passed in command-line arguments.
+client_cnf="$stage/mysql-client.cnf"
+php -r '
+require $argv[1];
+if (!isset($dbUserName,$dbPassword) || !is_string($dbUserName) || $dbUserName === "" || !is_string($dbPassword)) {
+    fwrite(STDERR,"Database credentials missing in baseInfo.php.\n"); exit(1);
+}
+function midgardCnfValue(string $value): string {
+    if (strpos($value, "\0") !== false) { fwrite(STDERR,"Invalid database credential.\n"); exit(1); }
+    return "\"" . strtr($value, ["\\"=>"\\\\", "\""=>"\\\"", "\n"=>"\\n", "\r"=>"\\r", "\t"=>"\\t", "\x08"=>"\\b"]) . "\"";
+}
+echo "[client]\nhost=localhost\nuser=".midgardCnfValue($dbUserName)."\npassword=".midgardCnfValue($dbPassword)."\n";
+' "$next/baseInfo.php" > "$client_cnf"
+chmod 600 "$client_cnf"
+# MySQL 8.0 may read ~/.mylogin.cnf even with --defaults-file. Isolate that
+# lookup so any saved root login never overrides the installed bot account.
+db_mysql() {
+  MYSQL_TEST_LOGIN_FILE="$stage/no-login.cnf" mysql --defaults-file="$client_cnf" "$@"
+}
+db_mysql --batch --skip-column-names "$db" -e 'SELECT 1' >/dev/null || {
+  echo "Could not authenticate using the database account in baseInfo.php. No database or live source changes made." >&2
+  exit 1
+}
+echo "Database authentication OK (existing bot database account)."
+db_mysql --batch --skip-column-names "$db" -e "SELECT COUNT(*) FROM pays WHERE state IN ('processing','sending_receipt')" | grep -qx '0' || { echo "An invoice is in progress; wait for resolution."; exit 1; }
 if systemctl is-active --quiet apache2; then apache_active=1; fi
 if systemctl is-active --quiet cron; then cron_active=1; fi
 ((cron_active == 0)) || systemctl stop cron
@@ -60,9 +84,9 @@ done
 if pgrep -f '[p]hp .*wizwizxui-timebot/(settings/|bot\.php)' >/dev/null; then
   echo "Bot CLI worker still active; update aborted."; exit 1
 fi
-mysql --batch --skip-column-names "$db" -e "SELECT COUNT(*) FROM pays WHERE state IN ('processing','sending_receipt')" | grep -qx '0' || { echo "An invoice is in progress; update aborted."; exit 1; }
+db_mysql --batch --skip-column-names "$db" -e "SELECT COUNT(*) FROM pays WHERE state IN ('processing','sending_receipt')" | grep -qx '0' || { echo "An invoice is in progress; update aborted."; exit 1; }
 maintenance=1
-mysql "$db" < "$next/install/migrate.sql"
+db_mysql "$db" < "$next/install/migrate.sql"
 # Deployment contains only runtime files; no public database script or git metadata.
 rm -rf -- "$next/.git" "$next/install" "$next/createDB.php" "$next/update.sh" "$next/wizwiz.sh" "$next/README.md"
 chown -R www-data:www-data "$next"
