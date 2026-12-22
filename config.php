@@ -82,8 +82,8 @@ function kzmButtonStyle($button, $buttonValues = []){
         return 'success';
     }
 
-    // Apple store: preserve explicit styles for its own callbacks only.
-    if (str_starts_with($callback, 'kzmApple:') &&
+    // Preserve explicit styles for the Apple and digital stores.
+    if ((str_starts_with($callback, 'kzmApple:') || str_starts_with($callback, 'kd:') || ($url==='https://t.me/Configsupporter' && $callback==='')) &&
         in_array($button['style'] ?? null, ['success','danger','primary'], true)) return $button['style'];
 
     // All remaining actions (support, guidance, settings, discounts) are blue.
@@ -430,6 +430,18 @@ function getMainKeys(){
     // Customers see Apple only after a manager enables the completed store.
     if (is_file(__DIR__.'/appleidbot.php') && (kzmIsManager() || ($GLOBALS['botState']['appleStoreEnabled']??'off')==='on'))
         array_splice($mainKeys,1,0,[[['text'=>str_replace('🍏','🍎',($buttonValues['apple_store']??'🍎 خرید اپل آیدی')),'callback_data'=>'kzmApple:menu','style'=>'success']]]);
+    if (function_exists('kzmDigitalVisible') && kzmDigitalVisible()) {
+        // Put all new shops directly beneath Apple (or below VPN if Apple is off).
+        $insertAt=1;
+        if (($mainKeys[1][0]['callback_data']??'')==='kzmApple:menu') $insertAt=2;
+        array_splice($mainKeys,$insertAt,0,[
+            [['text'=>'🤖 خرید اکانت هوش مصنوعی','callback_data'=>'kd:ai','style'=>'success']],
+            [['text'=>'💎 خرید پرمیوم تلگرام','callback_data'=>'kd:cat:premium','style'=>'success']],
+            [['text'=>'⭐ خرید استارز تلگرام','callback_data'=>'kd:cat:stars','style'=>'success']],
+            [['text'=>'🎵 خرید اکانت موزیک','callback_data'=>'kd:music','style'=>'success']],
+            [['text'=>'📱 شماره مجازی','callback_data'=>'kd:virtual','style'=>'success']]
+        ]);
+    }
     if(kzmIsManager()) $mainKeys[] = [['text'=>"مدیریت ربات ⚙️",'callback_data'=>"managePanel"]];
     return kzmStyleReplyMarkup(['inline_keyboard'=>$mainKeys]);
 }
@@ -545,6 +557,7 @@ function getAdminKeys(){
         [['text'=>$buttonValues['user_reports'],'callback_data'=>"userReports"]],
         [['text'=>'🎁 مدیریت همکاری و پاداش','callback_data'=>'kzmRAdmin']],
         (is_file(__DIR__.'/appleidbot.php')?[['text'=>($buttonValues['apple_admin']??'🍏 مدیریت اپل آیدی'),'callback_data'=>'kzmApple:admin','style'=>'primary']]:[]),
+        (is_file(__DIR__.'/digitalstore.php')?[['text'=>'💵 مدیریت خدمات دلاری','callback_data'=>'kd:admin','style'=>'primary']]:[]),
         (kzmIsManager()?[['text'=>$buttonValues['admins_list'],'callback_data'=>"adminsList"],['text'=>'مدیریت پشتیبان رسید','callback_data'=>'receiptSupportSettings']]:[]),
         (kzmIsManager() ? [['text'=>$buttonValues['increase_wallet'],'callback_data'=>'increaseUserWallet'],['text'=>$buttonValues['decrease_wallet'],'callback_data'=>'decreaseUserWallet']] : []),
         [['text'=>$buttonValues['create_account'],'callback_data'=>"createMultipleAccounts"],
@@ -1171,6 +1184,7 @@ function getBotSettingKeys(){
     else $paymentKeys = array();
     $stmt->close();
     return json_encode(['inline_keyboard'=>[
+        [['text'=>'💵 مدیریت خدمات دلاری','callback_data'=>'kd:admin']],
         [
             ['text'=>"🎗 بنر بازاریابی 🎗",'callback_data'=>"inviteSetting"]
             ],
