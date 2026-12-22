@@ -318,48 +318,6 @@ alishop1 ta 9999✅
 ♦️اگه به مشکل بر خوردین پشتیبان آنلاین است❗️
 
 https://t.me/configsupporter",
-    'pay_with_tron_wallet'=>"♻️ عزیزم مبلغ AMOUNT ترون رو به والت زیر ارسال کن و تکسید آیدی واریزی ترون رو برام ارسال کن :
-
-🔰 <code>TRON-WALLET</code>",
-    'incorrect_tax_id'=>"تکسید آیدی وارد شده نامعتبر است",
-    'used_tax_id'=>"این تکسید آیدی قبلا استفاده شده است",
-    'in_review_tax_id'=>"تراکنش شما در صف بررسی قرار گرفت",
-    'user_taxid_rejected'=>"تراکنش ناموفق TYPE (ترون)
-    
-آیدی کاربر: USERID
-اسم: NAME
-یوزرنیم: USERNAME
-
-تکسید آیدی: TAXID
-
-<b>بعد از 5 تلاش رد گردید</b>",
-    'your_taxid_rejected'=>"تراکنش TYPE شما با تکسید آیدی: TAXID
-
-<b>بعد از 5 تلاش رد شد</b>",
-    'incorrect_user_taxid_rejected'=>"تراکنش ناموفق TYPE (ترون)
-    
-آیدی کاربر: USERID
-اسم: NAME
-یوزرنیم: USERNAME
-
-تکسید آیدی: TAXID
-
-<b>به دلیل ثبت تراکنش نادرست رد شد</b>",
-    'your_incorrect_taxid_rejected'=>"تراکنش TYPE شما با تکسید آیدی: TAXID
-
-<b>به دلیل ثبت تراکنش نادرست رد شد</b>",
-    'partially_paid_user_taxid'=>"تراکنش ناموفق TYPE (ترون)
-    
-آیدی کاربر: USERID
-اسم: NAME
-یوزرنیم: USERNAME
-
-تکسید آیدی: TAXID
-
-<b>به دلیل عدم مطابقت مبلغ تراکنش رد شد</b>",
-    'you_have_partially_paid'=>"تراکنش TYPE شما با تکسید آیدی: TAXID
-
-<b>به دلیل عدم مطابقت مبلغ تراکنش رد شد</b>",
     'agent_discount_settings'=>"مدیریت تخفیف های نماینده AGENT-NAME",
     'config_doesnt_exist'=>"کانفیگ یافت نشد"
 ];
@@ -379,17 +337,17 @@ $buttonValues = [
     'plan_settings'=>'🪣 مدیریت پلن ها',
     'discount_settings'=>"🎁 مدیریت تخفیف ها",
     'main_button_settings'=>"🕹 مدیریت دکمه ها ",
-    'gateways_settings'=>'💳 تنظیمات درگاه و کانال',
+    'gateways_settings'=>'💳 تنظیمات پرداخت و کانال',
     'bot_settings'=>'⚙️ تنظیمات ربات',
     'tickets_list'=>'📪 تیکت ها',
     'message_to_all'=>"📨 ارسال پیام همگانی",
     'forward_to_all'=>"📨 فروارد پیام همگانی",
     'back_to_main'=>'⤵️ برگرد به منوی اصلی ',  
     'cart_to_cart'=>"💳 کارت به کارت",
-    'now_payment_gateway'=>"💳 درگاه NowPayment",
-    'zarinpal_gateway'=> "💳 درگاه زرین پال",
-    'nextpay_gateway'=>"💳 درگاه نکست پی",
-    'weswap_gateway'=>"💳 درگاه ارزی ریالی",
+
+
+
+
     'approve' => 'تایید ✅',
     'approved' => 'تایید شد',
     'decline' => 'عدم تایید ❌',
@@ -444,7 +402,7 @@ $buttonValues = [
     'start_bot'=>"شروع ربات",
     'enable_config'=>"فعال سازی کانفیگ",
     'disable_config'=>"غیر فعال سازی کانفیگ",
-    "tron_gateway"=>"درگاه ترون",
+
     'plan_discount'=>"روی پلن",
     'server_discount'=>"روی سرور"
 ];
