@@ -77,7 +77,6 @@ $arrays = [
     "ALTER TABLE `users` ADD `phone` varchar(15)  CHARACTER SET utf8 COLLATE utf8_general_ci AFTER `date`, ADD `refered_by` bigint(10) AFTER `phone`, ADD `step` varchar(1000)  CHARACTER SET utf8 COLLATE utf8_general_ci AFTER `refered_by`, ADD `freetrial` varchar(10)  CHARACTER SET utf8 COLLATE utf8_general_ci AFTER `step`, ADD `isAdmin` tinyint(1)  NOT NULL DEFAULT 0 AFTER `freetrial`, ADD `first_start` varchar(10) AFTER `isAdmin`;",
     "ALTER TABLE `needed_sofwares` CHANGE `title` `title` VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL;",
     "ALTER TABLE `server_plans` ADD `dest` VARCHAR(1000) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL AFTER `rahgozar`, ADD `serverNames` TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL AFTER `dest`;",
-    "ALTER TABLE `pays` CHANGE `payid` `payid` VARCHAR(500) NULL DEFAULT NULL;",
     "ALTER TABLE `setting` CHANGE `type` `type` VARCHAR(5000) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL;",
     "ALTER TABLE `server_plans` ADD `spiderX` VARCHAR(500) NULL AFTER `serverNames`;",
     "ALTER TABLE `server_plans` ADD `flow` VARCHAR(50) NOT NULL DEFAULT 'None' AFTER `spiderX`;",
@@ -106,7 +105,6 @@ $arrays = [
     "ALTER TABLE `server_info` CHANGE `title` `title` VARCHAR(200) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL;",
     "UPDATE `orders_list` SET `status` = 1",
     "ALTER TABLE `orders_list` ADD `uuid` VARCHAR(1000) NULL AFTER `remark`;",
-    "ALTER TABLE `pays` ADD `tron_price` DOUBLE(255,2) NOT NULL DEFAULT '0' AFTER `price`;",
     "ALTER TABLE `gift_list` CHANGE `id` `id` INT(255) NOT NULL AUTO_INCREMENT;",
     "ALTER TABLE `users` CHANGE `discount_percent` `discount_percent` VARCHAR(1000) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL DEFAULT NULL;",
     "UPDATE `users` SET discount_percent = IF(discount_percent = 0, NULL, CONCAT('{\"normal\": ', discount_percent, '}')) WHERE discount_percent REGEXP '^[0-9]+$';",
@@ -120,7 +118,7 @@ $arrays = [
     "ALTER TABLE `orders_list` CHANGE `uuid` `uuid` TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_persian_ci NULL DEFAULT NULL;"
     ];
 function updateBot(){
-    global $arrays, $connection, $walletwizwiz, $nowPaymentKey, $zarinpalId;
+    global $arrays, $connection, $walletwizwiz;
     
     foreach($arrays as $query){
         try{
@@ -141,17 +139,16 @@ function updateBot(){
             $connection->query($query);
         }
         
-        $newData = file_get_contents("../settings/botstate.json");
+        $legacy=json_decode(file_get_contents("../settings/botstate.json"),true)??[];
+        foreach(['nowPaymentWallet','nowPaymentOther','nowpayment','zarinpal','nextpay','tronWallet','weSwapState','USDRate','TRXRate','rateLimit'] as $key)unset($legacy[$key]);
+        $newData=$connection->real_escape_string(json_encode($legacy,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR));
         $checkExist = $connection->query("SELECT * FROM `setting` WHERE `type` = 'BOT_STATES'");
         if(mysqli_num_rows($checkExist) == 0) $connection->query("INSERT INTO `setting` (`type`, `value`) VALUES ('BOT_STATES', '$newData')");
     }
-    if(isset($nowPaymentKey) && isset($zarinpalId)){
+    if(isset($walletwizwiz)){
         $paymentKeys = array();
         $paymentKeys['bankAccount'] = $walletwizwiz;
         $paymentKeys['holderName'] = "";
-        $paymentKeys['nowpayment'] = $nowPaymentKey;
-        $paymentKeys['zarinpal'] = $zarinpalId;
-        $paymentKeys['nextpay'] = "";
         
         $paymentKeys = json_encode($paymentKeys);
         $checkExist = $connection->query("SELECT * FROM `setting` WHERE `type` = 'PAYMENT_KEYS'");
@@ -175,49 +172,6 @@ function updateBot(){
             }
         }
     }
-    
-    $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'BOT_STATES'");
-    $stmt->execute();
-    $isExists = $stmt->get_result();
-    $stmt->close();
-    if($isExists->num_rows>0){
-        
-        $botState = $isExists->fetch_assoc()['value'];
-        if(!is_null($botState)) $botState = json_decode($botState,true);
-        else $botState = array();
-        
-        if(!isset($botState['USDRate']) && !isset($botState['TRXRate'])){
-            $query = "UPDATE `setting` SET `value` = ? WHERE `type` = 'BOT_STATES'";
-            
-            $rate = json_decode(file_get_contents("https://api.changeto.technology/api/rate"),true)['result'];
-            if(!empty($rate['USD'])) $botState['USDRate'] = $rate['USD'];
-            if(!empty($rate['TRX'])) $botState['TRXRate'] = $rate['TRX'];
-            
-            $newData = json_encode($botState);
-            
-            $stmt = $connection->prepare($query);
-            $stmt->bind_param("s", $newData);
-            $stmt->execute();
-            $stmt->close();
-        }
-    }
-    else{
-        $query = "INSERT INTO `setting` (`type`, `value`) VALUES ('BOT_STATES', ?)";
-
-        $botState = array();
-        
-        $rate = json_decode(file_get_contents("https://api.changeto.technology/api/rate"),true)['result'];
-        if(!empty($rate['USD'])) $botState['USDRate'] = $rate['USD'];
-        if(!empty($rate['TRX'])) $botState['TRXRate'] = $rate['TRX'];
-        
-        $newData = json_encode($botState);
-        
-        $stmt = $connection->prepare($query);
-        $stmt->bind_param("s", $newData);
-        $stmt->execute();
-        $stmt->close();
-    }
-    
     
     if(file_exists(getcwd() . '/tempCookie.txt')) unlink('../tempCookie.txt');
     if(file_exists(getcwd() . '/settings/messagewizwiz.json')) unlink('../settings/messagewizwiz.json');
