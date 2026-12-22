@@ -2,6 +2,7 @@
 define('KZM_WEBHOOK_ENTRY',true);
 include_once __DIR__.'/config.php';
 if (is_file(__DIR__.'/appleidbot.php')) require_once __DIR__.'/appleidbot.php';
+if (is_file(__DIR__.'/digitalstore.php')) require_once __DIR__.'/digitalstore.php';
 // === KZM REWARDS MODULE BEGIN ===
 // KZM Rewards — included by bot.php, not a standalone webhook.
 if (!defined('KZM_WEBHOOK_ENTRY')) exit;
@@ -111,6 +112,7 @@ function kzmREscape($v) { return htmlspecialchars((string)$v,ENT_QUOTES|ENT_SUBS
 function kzmRKind($type) {
     if ($type==='BUY_SUB') return 'buy';
     if ($type==='APPLE_ID') return 'apple';
+    if ($type==='DIGITAL_STORE') return 'digital';
     if (in_array($type,['RENEW_ACCOUNT','RENEW_SCONFIG'],true)) return 'renew';
     if (preg_match('/^INCREASE_(DAY|VOLUME)_\d+_\d+$/D',$type,$m)) return strtolower($m[1]);
     return null;
@@ -123,7 +125,7 @@ function kzmRStats($uid,$cfg,$agent=false) {
         COALESCE(SUM(kind IN ('day','volume')),0) AS extra_count,
         MIN(UNIX_TIMESTAMP(completed_at)) AS oldest
         FROM kzm_reward_sales WHERE user_id=? AND completed_at>FROM_UNIXTIME(?)
-        AND voided_at IS NULL AND amount>0 AND amount>=?",'sii',(string)$uid,$cutoff,kzmRMinAmount($cfg,$agent))[0];
+        AND kind<>'digital' AND voided_at IS NULL AND amount>0 AND amount>=?",'sii',(string)$uid,$cutoff,kzmRMinAmount($cfg,$agent))[0];
 }
 function kzmRBase($u,$cfg,$plan=0,$server=0) {
     global $botState;
@@ -229,6 +231,8 @@ function kzmRAuditSafe($action,$detail) {
 // usage counter happen together, while the invoice is still pending and owned.
 function kzmRCoupon($rowId,$code,$expectedType) {
     global $connection,$from_id;
+    // Reject digital coupons before any transaction or discount counter update.
+    if($expectedType==='DIGITAL_STORE')kzmStop('خدمات دلاری شامل کد تخفیف نیستند.');
     $tx=false;
     try {
         $connection->begin_transaction();$tx=true;
@@ -332,7 +336,7 @@ function kzmRLeaderboard($agent,$cfg) {
     $rows=kzmRRows("SELECT u.userid,u.name,u.is_agent,u.discount_percent,a.n,a.spend,a.main_count,a.extra_count
         FROM (SELECT user_id,COUNT(*) n,SUM(amount) spend,SUM(kind IN ('buy','renew','apple')) main_count,
         SUM(kind IN ('day','volume')) extra_count FROM kzm_reward_sales
-        WHERE completed_at>FROM_UNIXTIME(?) AND voided_at IS NULL AND amount>0 AND amount>=? GROUP BY user_id) a
+        WHERE completed_at>FROM_UNIXTIME(?) AND kind<>'digital' AND voided_at IS NULL AND amount>0 AND amount>=? GROUP BY user_id) a
         JOIN users u ON u.id=(SELECT MIN(x.id) FROM users x WHERE x.userid=a.user_id)
         WHERE (u.is_agent=1)=? AND u.step<>'banned' AND u.isAdmin=0 AND u.userid<>?",'iiis',$cutoff,kzmRMinAmount($cfg,$agent),$agent?1:0,(string)$admin);
     foreach($rows as &$row)$row['r']=kzmRCalc($row,$row,$cfg);
@@ -419,9 +423,9 @@ function kzmRHistory() {
     $cfg=kzmRSettings();
     if (kzmRFixedAgent($userInfo,$cfg) && !kzmRPrivateManager()) kzmStop('باشگاه همکاران غیرفعال است؛ تخفیف اختصاصی شما ثابت است.');
     $window=kzmRWindow($cfg,(int)($userInfo['is_agent']??0)===1);
-    $rows=kzmRRows('SELECT *,UNIX_TIMESTAMP(completed_at) AS completed_epoch FROM kzm_reward_sales WHERE user_id=? ORDER BY completed_at DESC,pay_id DESC LIMIT 10','s',(string)$from_id);
+    $rows=kzmRRows("SELECT *,UNIX_TIMESTAMP(completed_at) AS completed_epoch FROM kzm_reward_sales WHERE user_id=? AND kind<>'digital' ORDER BY completed_at DESC,pay_id DESC LIMIT 10",'s',(string)$from_id);
     $lines=['<b>📜 آخرین ۱۰ خرید ثبت‌شده</b>'];
-    $labels=['buy'=>'خرید','renew'=>'تمدید','day'=>'افزایش زمان','volume'=>'افزایش حجم','apple'=>'اپل آیدی'];
+    $labels=['buy'=>'خرید','renew'=>'تمدید','day'=>'افزایش زمان','volume'=>'افزایش حجم','apple'=>'اپل آیدی','digital'=>'خدمات دلاری'];
     foreach($rows as $row) {
         $lines[]='━━━━━━━━━━━━━━';
         $lines[]='🧾 #'.$row['pay_id'].' | '.$labels[$row['kind']].' | '.kzmRMoney($row['amount']);
@@ -518,7 +522,7 @@ function kzmRFinance($days) {
         SUM(CASE WHEN actual_cost IS NOT NULL THEN amount ELSE 0 END) net_cost_known
         FROM kzm_reward_sales WHERE voided_at IS NULL AND completed_at>FROM_UNIXTIME(?) GROUP BY kind",'i',$cutoff);
     $net=0;$gross=0;$discount=0;$unknown=0;$n=0;$costCount=0;$cost=0;$costNet=0;
-    $labels=['buy'=>'خرید سرویس','renew'=>'تمدید','day'=>'افزایش زمان','volume'=>'افزایش حجم','apple'=>'اپل آیدی'];
+    $labels=['buy'=>'خرید سرویس','renew'=>'تمدید','day'=>'افزایش زمان','volume'=>'افزایش حجم','apple'=>'اپل آیدی','digital'=>'خدمات دلاری'];
     $detail=[];
     foreach($rows as $row){
         $n+=(int)$row['n'];$net+=(int)$row['net'];$gross+=(int)$row['gross_known'];$discount+=(int)$row['discount_known'];$unknown+=(int)$row['unknown_count'];
@@ -526,7 +530,7 @@ function kzmRFinance($days) {
         $detail[]=$labels[$row['kind']].': '.$row['n'].' سفارش | '.kzmRMoney($row['net']);
     }
     $groups=kzmRRows("SELECT is_agent,COUNT(*) n,SUM(amount) net FROM kzm_reward_sales WHERE voided_at IS NULL AND completed_at>FROM_UNIXTIME(?) GROUP BY is_agent",'i',$cutoff);
-    $lines=['<b>📊 گزارش مالی باشگاه | KZM</b>',$period,'━━━━━━━━━━━━━━',
+    $lines=['<b>📊 گزارش مالی فروش | KZM</b>',$period,'خدمات دلاری فقط در گزارش مالی ثبت می‌شوند و مشمول پاداش باشگاه نیستند.','━━━━━━━━━━━━━━',
         '🧾 فروش موفق: '.number_format($n).' سفارش',
         '💰 فروش ناخالص (قیمت اصلی ثبت‌شده): <b>'.kzmRMoney($gross).'</b>',
         '🎁 تخفیف اعطاشده (مبلغ قطعی): <b>'.kzmRMoney($discount).'</b>',
@@ -579,9 +583,9 @@ function kzmRFindUser($uid,$edit=true,$back='kzmRAdmin') {
     $sales=kzmRRows("SELECT COUNT(*) AS total,COALESCE(SUM(amount),0) AS paid,
         COALESCE(SUM(CASE WHEN gross IS NOT NULL AND gross>=amount THEN gross-amount ELSE 0 END),0) AS savings,
         COALESCE(SUM(gross IS NULL),0) AS unknown
-        FROM kzm_reward_sales WHERE user_id=? AND voided_at IS NULL",'s',(string)$uid)[0];
+        FROM kzm_reward_sales WHERE user_id=? AND kind<>'digital' AND voided_at IS NULL",'s',(string)$uid)[0];
     $recent=kzmRRows("SELECT pay_id,kind,amount,completed_at FROM kzm_reward_sales
-        WHERE user_id=? AND voided_at IS NULL ORDER BY completed_at DESC,pay_id DESC LIMIT 5",'s',(string)$uid);
+        WHERE user_id=? AND kind<>'digital' AND voided_at IS NULL ORDER BY completed_at DESC,pay_id DESC LIMIT 5",'s',(string)$uid);
     $username=trim((string)($u['username']??''));
     if(preg_match('/^[A-Za-z0-9_]{5,32}$/D',$username))$username='@'.$username;
     if($username==='' || $username==='ندارد')$username='ثبت نشده';
@@ -608,7 +612,7 @@ function kzmRFindUser($uid,$edit=true,$back='kzmRAdmin') {
         'تخفیف ثبت‌شده: '.kzmRMoney($sales['savings'])];
     if($sales['unknown'])$lines[]='قیمت اصلی '.$sales['unknown'].' سفارش قدیمی نامعلوم است.';
     if($recent){
-        $labels=['buy'=>'خرید','renew'=>'تمدید','day'=>'افزایش زمان','volume'=>'افزایش حجم','apple'=>'اپل آیدی'];
+        $labels=['buy'=>'خرید','renew'=>'تمدید','day'=>'افزایش زمان','volume'=>'افزایش حجم','apple'=>'اپل آیدی','digital'=>'خدمات دلاری'];
         $lines[]='━━━━━━━━━━━━━━';$lines[]='<b>🧾 ۵ خرید موفق اخیر</b>';
         foreach($recent as $sale)$lines[]='#'.$sale['pay_id'].' | '.($labels[$sale['kind']]??'سفارش').' | '.kzmRMoney($sale['amount']).' | '.kzmREscape($sale['completed_at']);
     }
@@ -931,7 +935,7 @@ function receiptOperator() {
     // callbacks, not on VPN payments, wallet administration or other sections.
     return function_exists('kzmAppleSupportId') &&
         (string)$from_id===kzmAppleSupportId() &&
-        preg_match('/^kzmApple:(?:approve|reject|manage):[a-f0-9]{24}$/D',(string)($GLOBALS['data']??''))===1 &&
+        preg_match('/^(?:kzmApple|kd):(?:approve|reject|manage):[a-f0-9]{24}$/D',(string)($GLOBALS['data']??''))===1 &&
         isset($GLOBALS['update']->callback_query);
 }
 // KZM payment guard. Requires the additive payment migration and InnoDB users/pays.
@@ -1100,7 +1104,7 @@ function kzmReferralSettle(int $id): bool {
 
 function kzmReferralKindLabel(string $type): string {
     $kind=kzmRKind($type);
-    return ['buy'=>'خرید سرویس جدید','renew'=>'تمدید سرویس','volume'=>'افزایش حجم','day'=>'افزایش مدت','apple'=>'خرید اپل آیدی'][$kind]??'خرید';
+    return ['buy'=>'خرید سرویس جدید','renew'=>'تمدید سرویس','volume'=>'افزایش حجم','day'=>'افزایش مدت','apple'=>'خرید اپل آیدی','digital'=>'خرید خدمات دلاری'][$kind]??'خرید';
 }
 function kzmReferralNoticeUser(string $uid): string {
     $r=kzmRRows('SELECT name,username FROM users WHERE userid=?','s',$uid);
@@ -1278,6 +1282,16 @@ function kzmPaymentClaim($hash, $method, $typePattern, $localFinalizer=null) {
             $connection->rollback(); kzmStop('این سفارش با کیف پول قابل پرداخت نیست.');
         }
 
+        // The digital quote and card-instruction lock are checked AGAIN inside
+        // the transaction that owns the pays row, before any wallet debit.
+        if ($p['type']==='DIGITAL_STORE') {
+            $digital=kzmRRows('SELECT expires_at,card_issued_at,status FROM kzm_digital_orders WHERE pay_id=? FOR UPDATE','i',(int)$p['id']);
+            if(count($digital)!==1 || $digital[0]['status']!=='awaiting_payment' ||
+                ($method==='wallet' && (!kzmDigitalFullPrice($p) || (int)$digital[0]['expires_at']<=time() || (int)$digital[0]['card_issued_at']!==0)) ||
+                ($method==='card' && (int)$digital[0]['card_issued_at']===0)) {
+                $connection->rollback();$tx=false;kzmStop('مهلت فاکتور یا روش پرداخت معتبر نیست. سفارش را بررسی کنید.');
+            }
+        }
         $amount = filter_var($p['price'], FILTER_VALIDATE_INT);
         if ($amount === false || $amount < 0 || ($p['type'] === 'INCREASE_WALLET' && $amount === 0)) {
             $connection->rollback(); kzmStop('مبلغ سفارش معتبر نیست.');
@@ -1310,7 +1324,7 @@ function kzmPaymentClaim($hash, $method, $typePattern, $localFinalizer=null) {
         if ($localFinalizer!==null) {
             // Apple sales are wholly local: debit/receipt, paid state, stock
             // allocation and order state commit together, with no crash window.
-            if ($p['type']!=='APPLE_ID' || $automatic || !is_callable($localFinalizer))
+            if (!in_array($p['type'],['APPLE_ID','DIGITAL_STORE'],true) || $automatic || !is_callable($localFinalizer))
                 throw new RuntimeException('Invalid local payment finalizer');
             $final=$method==='wallet'?'paid_with_wallet':'approved';
             $s=kzmSql("UPDATE pays SET state=? WHERE id=? AND state='processing'",'si',$final,$id);
@@ -1543,7 +1557,7 @@ function kzmRNotifyResolvedSale($payId,$uid) {
     // This path is used only when a manager has conclusively verified delivery
     // and committed a review-required order as successful.
     try {
-        $sale=kzmRRows('SELECT amount FROM kzm_reward_sales WHERE pay_id=? AND user_id=? AND voided_at IS NULL AND amount>0','is',(int)$payId,(string)$uid);
+        $sale=kzmRRows("SELECT amount FROM kzm_reward_sales WHERE pay_id=? AND user_id=? AND kind<>'digital' AND voided_at IS NULL AND amount>0",'is',(int)$payId,(string)$uid);
         if(count($sale)!==1)return;
         $users=kzmRRows('SELECT is_agent,discount_percent FROM users WHERE userid=?','s',(string)$uid);
         if(count($users)!==1)return;
@@ -1631,7 +1645,7 @@ function ownerSaleReport($uid,$price,$kind,$method,$remark='', $volume=null,$day
                 $lines[]='💵 درآمد این فروش: '.$money($sale[0]['amount']);
                 $cfg=kzmRSettings();
                 $ru=kzmRRows('SELECT is_agent,discount_percent FROM users WHERE userid=?','s',(string)$uid);
-                if(count($ru)===1) {
+                if(count($ru)===1 && $sale[0]['kind']!=='digital') {
                     $rs=kzmRCalc($ru[0],kzmRStats($uid,$cfg,(int)$ru[0]['is_agent']===1),$cfg);
                     $lines[]=($rs['agent'] && empty($cfg['agent_club'])?'🤝 تخفیف عمومی ثابت همکار: ':'🎯 تخفیف عمومی خرید بعدی: ').$rs['rate'].'٪ | '.kzmRLevel($rs,$cfg);
                     kzmRSendNextDiscount($uid,$payment['id'],$cfg,$rs,$sale[0]['amount']);
@@ -2426,7 +2440,7 @@ function kzmApproveVolume($match) {
     }
 }
 
-if (defined('KZM_AUTO_CRON')) { kzmAutoRun(); kzmReferralDrain(microtime(true)+8); return; }
+if (defined('KZM_AUTO_CRON')) { if(function_exists('kzmDigitalCron')) kzmDigitalCron(); kzmAutoRun(); kzmReferralDrain(microtime(true)+8); return; }
 
 if (kzmIsManager() && $data === 'receiptSupportSettings') {
     editText($message_id,'آیدی پشتیبان فعلی: '.receiptSupportId(),json_encode(['inline_keyboard'=>[[['text'=>'تغییر پشتیبان','callback_data'=>'receiptSupportEdit']],[['text'=>'بازگشت','callback_data'=>'managePanel']]]])); exit;
@@ -2450,7 +2464,7 @@ if(kzmIsManager() && (string)$chat_id===(string)$from_id && preg_match('/^\/payr
         $s=kzmSql("SELECT p.state,p.type,p.user_id,p.price,l.method,l.amount,l.previous_state FROM pays p JOIN kzm_payment_log l ON l.pay_id=p.id WHERE p.id=? FOR UPDATE",'i',$id);
         $row=$s->get_result()->fetch_assoc();$s->close();
         if(!$row || $row['state']!=='review_required'){ $connection->rollback();kzmStop('فقط سفارش review_required قابل تعیین تکلیف است.');}
-        if ($row['type']==='APPLE_ID' && $action==='done') { $connection->rollback();kzmStop('برای سفارش اپل آیدی از بخش مدیریت اپل آیدی و بررسی پرداخت استفاده کنید.'); }
+        if (in_array($row['type'],['APPLE_ID','DIGITAL_STORE'],true) && $action==='done') { $connection->rollback();kzmStop('برای این سفارش از بخش مدیریت فروشگاه و بررسی پرداخت استفاده کنید.'); }
         if($action==='done' && $row['method']==='receipt'){ $connection->rollback();kzmStop('رسید باید ابتدا از مسیر بررسی رسید پردازش شود؛ done مجاز نیست.'); }
         if($action==='refund' && $row['method']!=='wallet'){ $connection->rollback();kzmStop('برگشت پرداخت غیرکیف‌پول باید خارج از ربات انجام شود.');}
         if($action==='retry' && $row['method']==='wallet'){ $connection->rollback();kzmStop('برای کیف پول ابتدا پس از بررسی عدم تحویل، refund بزنید؛ سپس سفارش جدید.'); }
@@ -3045,6 +3059,7 @@ function kzmNameDispatch() {
 
 // The Apple store module is separate from the existing VPN/payment handlers.
 if (function_exists('kzmAppleDispatch')) kzmAppleDispatch();
+if (function_exists('kzmDigitalDispatch')) kzmDigitalDispatch();
 
 kzmSvcDispatch();
 $kzmNameAccepted=kzmNameDispatch();
@@ -3610,6 +3625,7 @@ function kzmProfilePaymentType($type) {
     if ($type==='INCREASE_WALLET') return '💳 شارژ کیف پول';
     if ($type==='BUY_SUB') return '🛒 خرید سرویس';
     if ($type==='APPLE_ID') return '🍏 خرید اپل آیدی';
+    if ($type==='DIGITAL_STORE') return '🛍️ خرید خدمات دلاری';
     if ($type==='RENEW_ACCOUNT' || $type==='RENEW_SCONFIG') return '🔄 تمدید سرویس';
     if (strpos($type,'INCREASE_DAY_')===0) return '⏳ افزایش مدت';
     if (strpos($type,'INCREASE_VOLUME_')===0) return '📈 افزایش حجم';
