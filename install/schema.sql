@@ -431,3 +431,22 @@ INSERT INTO setting(type,value) SELECT 'PAYMENT_KEYS','{"bankAccount":"","holder
 INSERT INTO setting(type,value) SELECT 'INVITE_BANNER_AMOUNT','0' WHERE NOT EXISTS (SELECT 1 FROM setting WHERE type='INVITE_BANNER_AMOUNT');
 INSERT INTO setting(type,value) SELECT 'INVITE_BANNER_TEXT','{"type": "text", "text": "دوستان خود را به MIDGARD دعوت کنید.\\nLINK"}' WHERE NOT EXISTS (SELECT 1 FROM setting WHERE type='INVITE_BANNER_TEXT');
 INSERT IGNORE INTO kzm_reward_settings(id) VALUES(1);
+
+-- MIDGARD opt-in automatic renewal and traffic purchases.
+CREATE TABLE IF NOT EXISTS kzm_auto_service (
+    order_id INT NOT NULL PRIMARY KEY, identity_hash CHAR(64) NOT NULL,
+    enabled TINYINT NOT NULL DEFAULT 0, due_at BIGINT NOT NULL DEFAULT 0,
+    next_try BIGINT NOT NULL DEFAULT 0, last_notice BIGINT NOT NULL DEFAULT 0,
+    notice_reason VARCHAR(32) NOT NULL DEFAULT '',
+    KEY queue (enabled,due_at,next_try)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS kzm_auto_service_events (
+    pay_id INT NOT NULL PRIMARY KEY, order_id INT NOT NULL, identity_hash CHAR(64) NOT NULL,
+    remark VARCHAR(100) NOT NULL, kind VARCHAR(16) NOT NULL,
+    target_expire BIGINT NOT NULL, target_limit BIGINT NOT NULL,
+    wallet_after BIGINT NOT NULL, outcome VARCHAR(32) NOT NULL DEFAULT 'processing',
+    customer_sent TINYINT NOT NULL DEFAULT 0, owner_sent TINYINT NOT NULL DEFAULT 0,
+    next_notice BIGINT NOT NULL DEFAULT 0,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    KEY pending_notices (outcome,next_notice), KEY service_events (order_id,pay_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
