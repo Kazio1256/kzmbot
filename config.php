@@ -1496,7 +1496,7 @@ function getOrderDetailKeys($from_id,$id,$offset=0){
     if($found){
         if($paid&&($botState['renewAccountState']??'off')==='on')$rows[]=[['text'=>$buttonValues['renew_config'],'callback_data'=>"renewAccount$id"]];
         $r=[];if($paid&&($botState['increaseVolumeState']??'off')==='on')$r[]=['text'=>$buttonValues['increase_config_volume'],'callback_data'=>"increaseAVolume$id"];if($paid&&($botState['increaseTimeState']??'off')==='on')$r[]=['text'=>$buttonValues['increase_config_days'],'callback_data'=>"increaseADay$id"];if($r)$rows[]=$r;
-        $r=[];if(($botState['renewConfigLinkState']??'off')==='on')$r[]=['text'=>$buttonValues['renew_connection_link'],'callback_data'=>"changAccountConnectionLink$id"];if(($botState['updateConfigLinkState']??'off')==='on')$r[]=['text'=>$buttonValues['update_config_connection'],'callback_data'=>"updateConfigConnectionLink$id"];if($r)$rows[]=$r;
+        $r=[];if(($botState['renewConfigLinkState']??'off')==='on')$r[]=['text'=>'🔗 قطع لینک قبلی و دریافت لینک جدید','callback_data'=>"changAccountConnectionLink$id"];if(($botState['updateConfigLinkState']??'off')==='on')$r[]=['text'=>$buttonValues['update_config_connection'],'callback_data'=>"updateConfigConnectionLink$id"];if($r)$rows[]=$r;
         $r=[];if(($botState['qrConfigState']??'off')==='on')$r[]=['text'=>$buttonValues['qr_config'],'callback_data'=>"showQrConfig$id"];if(($botState['qrSubState']??'off')==='on')$r[]=['text'=>$buttonValues['qr_sub'],'callback_data'=>"showQrSub$id"];if($r)$rows[]=$r;
     }
     $rows[]=[['text'=>$buttonValues['delete_config'],'callback_data'=>"deleteMyConfig$id"]];
