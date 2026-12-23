@@ -156,13 +156,13 @@ function kzmAsDispatch(): void {
         $pref=kzmRRows('SELECT enabled FROM kzm_auto_service WHERE order_id=? AND identity_hash=?','is',$oid,$identity)[0]??[];
         $enabled=!empty($pref['enabled']);
         $msg="<b>🤖 تمدید و افزایش حجم خودکار ⚡️</b>\n\n💳 <b>موجودی کیف پول: ".kzmRMoney($u['wallet'])."</b>\n".
-            "👤 اشتراک: ".kzmREscape($o['remark'])."\nوضعیت: <b>".($enabled?'🟢 فعال':'🔴 غیرفعال')."</b>\n\n".
-            "📅 با رسیدن زمان باقی‌مانده به ۲۴ ساعت یا کمتر، اشتراک مطابق آخرین پلن تمدید می‌شود؛ حجم و زمان از نو محاسبه می‌شوند و حجم باقی‌مانده منتقل نمی‌شود.\n\n".
-            "📊 با رسیدن حجم باقی‌مانده به ۲ گیگابایت یا کمتر، در هر بررسی یک گیگابایت حجم خریداری می‌شود. در صورت نیاز همزمان، تمدید کامل اولویت دارد.\n\n".
+            "👤 اشتراک: ".kzmREscape($o['remark'])."\nوضعیت تمدید خودکار: <b>".($enabled?'🟢 فعال':'🔴 غیرفعال')."</b>\n\n".
+            "<b>هیچ وقت قطع نشو !</b>\n\n".
+            "📅 با رسیدن زمان باقی‌مانده به ۲۴ ساعت یا کمتر، به صورت خوکار اشتراک مطابق آخرین پلن تمدید می‌شود\n\n".
+            "📊 با رسیدن حجم باقی‌مانده به ۲ گیگابایت یا کمتر، به صورت خوکار یک گیگابایت حجم برای  شما خریداری می‌شود.\n\n".
             "💳 هزینه از کیف پول کسر و فاکتور در همین گفتگو ارسال می‌شود. تخفیف باشگاه اعمال می‌شود.\n\n".
             "🏷 قیمت فعلی تمدید: <b>".$renew."</b>".($p?" (".(int)$p['volume']." گیگ / ".(int)$p['days']." روز)":"").
-            "\n🏷 قیمت فعلی هر گیگ: <b>".$volume."</b>\n\n".
-            "⚠️ فعال‌سازی یعنی اجازه پرداخت خودکار با قیمت و تخفیف زمان خرید. در صورت کمبود موجودی، اختلال پنل یا مصرف سریع ممکن است اتصال قطع شود.";
+            "\n🏷 قیمت فعلی هر گیگ: <b>".$volume."</b>";
         if($lock!==null){kzmAsRelease($lock);$lock=null;}
         setUser();
         kzmSvcShow($msg,kzmAsKeys($oid),true,'HTML');
@@ -178,15 +178,56 @@ function kzmAsSend(string $uid,string $text,array $keys=[]): bool {
     $res=bot('sendMessage',$data,4000);
     return !empty($res->ok);
 }
-function kzmAsDefer(array $pref,array $o,string $reason,string $message,int $delay=60): void {
+function kzmAsDefer(array $pref,array $o,string $reason,string $message,int $delay=60): bool {
     $oid=(int)$o['id'];$now=time();
     kzmAsWrite('UPDATE kzm_auto_service SET next_try=? WHERE order_id=?','ii',$now+$delay,$oid);
-    if(($pref['notice_reason']??'')===$reason && $now-(int)$pref['last_notice']<43200)return;
-    // At most one low-wallet/config notice per 12h per reason. No repeated spam.
-    kzmAsWrite('UPDATE kzm_auto_service SET last_notice=?,notice_reason=? WHERE order_id=?','isi',$now,$reason,$oid);
-    kzmAsSend((string)$o['userid'],"⚠️ <b>تمدید و افزایش حجم خودکار</b>\n\nاشتراک: ".kzmREscape($o['remark'])."\n".$message,
+    // Successful notices: 12h cooldown per reason. Failed/uncertain sends:
+    // retry after 5 minutes, but never treat them as delivered for deletion.
+    $last=(string)($pref['notice_reason']??'');$elapsed=$now-(int)$pref['last_notice'];
+    if(($last===$reason && $elapsed<43200)||($last==='try_'.$reason && $elapsed<300))return false;
+    $ok=kzmAsSend((string)$o['userid'],"⚠️ <b>تمدید و افزایش حجم خودکار</b>\n\n👤 اشتراک: <code>".kzmREscape($o['remark'])."</code>\n\n".$message,
         [[['text'=>'💳 شارژ کیف پول','callback_data'=>'increaseMyWallet','style'=>'success']],
-         [['text'=>'🤖 مدیریت تمدید خودکار','callback_data'=>'as:menu:'.$oid]]]);
+         [['text'=>'🤖 مدیریت تمدید خودکار','callback_data'=>'as:menu:'.$oid,'style'=>'primary']],
+         [['text'=>'📦 مشاهده سرویس','callback_data'=>'kzmWarnDetails'.$oid,'style'=>'primary']],
+         [['text'=>'🔙 بازگشت به منوی اصلی','callback_data'=>'mainMenu','style'=>'danger']]]);
+    kzmAsWrite('UPDATE kzm_auto_service SET last_notice=?,notice_reason=? WHERE order_id=?','isi',time(),$ok?$reason:'try_'.$reason,$oid);
+    return $ok;
+}
+function kzmAsWalletMessage(string $kind,int $wallet,int $price,?string $final): string {
+    $action=$kind==='renew'?'تمدید کامل اشتراک':'افزایش ۱ گیگابایت حجم';
+    $msg="💳 <b>موجودی کیف پول کافی نیست!</b>\n\n".
+        "📦 عملیات مورد نیاز: ".$action."\n".
+        "💰 موجودی فعلی کیف پول: <b>".kzmRMoney($wallet)."</b>\n".
+        "🧾 هزینه با تخفیف فعلی: <b>".kzmRMoney($price)."</b>\n".
+        "➕ مبلغ مورد نیاز برای شارژ کیف پول: <b>".kzmRMoney(max(0,$price-$wallet))."</b>\n\n".
+        "پس از شارژ کیف پول، خرید خودکار مجدداً بررسی می‌شود.";
+    if($final!==null){
+        $msg.="\n\n🔴 ".($final==='time'?'زمان اشتراک به پایان رسیده است.':'حجم اشتراک به پایان رسیده است.').
+            " اگر همچنان بدون اعتبار باقی بماند، پس از مهلت <b>۵ روزه (۱۲۰ ساعت)</b> و تأیید مجدد شرایط حذف خواهد شد.".
+            " مهلت از اولین هشدار نهایی موفق همین دوره محاسبه می‌شود.";
+    }
+    return $msg;
+}
+// Called under the same per-service named lock as warnusers. The warning
+// worker owns deletion; this only records confirmed notification and current
+// insufficient-balance evidence. No schema migration/extra cron is needed.
+function kzmAsRecordFinalWallet(array $o,array $server,array $snap,string $reason,int $wallet,int $price,bool $sent): void {
+    try {
+        $table=kzmRRows("SELECT ENGINE AS e FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='kzm_warn_state'")[0]??null;
+        if(strtoupper((string)($table['e']??''))!=='INNODB')return;
+        $id=(int)$o['id'];$identity=kzmAsWarnIdentity($o,$server);
+        $row=kzmRRows('SELECT identity_hash,state_json,deleted_at FROM kzm_warn_state WHERE order_id=?','i',$id)[0]??null;
+        // Never overwrite another identity or its deletion outbox. The
+        // warning scanner will establish a fresh state on its next scan.
+        if($row && ($row['identity_hash']!==$identity || (int)$row['deleted_at']>0))return;
+        $state=$row?json_decode((string)$row['state_json'],true):[];
+        if(!is_array($state))$state=[];
+        $state=kzmAsWalletFinalState($state,$snap,$reason,$wallet,$price,$sent,time());
+        $json=json_encode($state,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR);
+        kzmAsWrite("INSERT INTO kzm_warn_state(order_id,identity_hash,state_json,deleted_at,notify_pending) VALUES(?,?,?,0,0)
+            ON DUPLICATE KEY UPDATE state_json=IF(identity_hash=VALUES(identity_hash) AND deleted_at=0,VALUES(state_json),state_json)",
+            'iss',$id,$identity,$json);
+    } catch(Throwable $e){error_log('KZM auto wallet final state deferred: '.$e->getMessage());}
 }
 function kzmAsTargetUnique(array $o,array $server): bool {
     $rows=kzmRRows("SELECT COUNT(*) AS n FROM orders_list o LEFT JOIN server_config s ON s.id=o.server_id
@@ -233,7 +274,7 @@ function kzmAsReserve(array $pref,array $o,array $server,array $snap,string $kin
         }
         $price=kzmAsPrice($u[0],$gross,$fid,$sid);
         $before=(int)$u[0]['wallet'];
-        if($before<$price){$connection->rollback();return ['low'=>true,'price'=>$price];}
+        if($before<$price){$connection->rollback();return ['low'=>true,'price'=>$price,'wallet'=>$before];}
         if($price>0 && kzmAsWrite('UPDATE users SET wallet=wallet-? WHERE userid=? AND wallet>=?','isi',$price,$uid,$price)!==1)
             throw new RuntimeException('Automatic wallet reservation failed');
         $s=kzmSql("INSERT INTO pays(hash_id,description,user_id,type,plan_id,volume,day,price,request_date,state,kzm_reward_gross)
@@ -331,7 +372,10 @@ function kzmAsProcess(array $pref): void {
         $job=kzmAsReserve($pref,$o,$server,$snap,$kind,$plan);
         if(!$job){kzmAsWrite('UPDATE kzm_auto_service SET next_try=? WHERE order_id=?','ii',time()+60,$oid);return;}
         if(!empty($job['low'])){
-            kzmAsDefer($pref,$o,'wallet','موجودی کافی نیست. مبلغ مورد نیاز: <b>'.kzmRMoney($job['price']).'</b>؛ پس از شارژ کیف پول دوباره بررسی می‌شود.');
+            $final=kzmAsInactiveReason($snap,time(),(int)$o['expire_date']);
+            $reason=$final!==null?'wallet_final_'.$final:'wallet_'.$kind;
+            $sent=kzmAsDefer($pref,$o,$reason,kzmAsWalletMessage($kind,(int)$job['wallet'],(int)$job['price'],$final));
+            if($final!==null)kzmAsRecordFinalWallet($o,$server,$snap,$final,(int)$job['wallet'],(int)$job['price'],$sent);
             return;
         }
         if(kzmAsWrite("UPDATE kzm_payment_log SET stage='remote_started' WHERE pay_id=? AND stage='reserved'",'i',(int)$job['id'])!==1)
