@@ -315,15 +315,10 @@ function kwSnapshot($res,$remark) {
         'reset'=>is_string($d['data_limit_reset_strategy']??null)?$d['data_limit_reset_strategy']:'unknown'];
 }
 function kwRecharged($old,$new) {
-    if (!is_array($old)||($old['kind']??'')!=='found') return false;
-    return ($old['created']!==''&&$new['created']!==''&&$old['created']!==$new['created'])
-        || ($old['expire']>0 && ($new['expire']===0||$new['expire']>$old['expire']))
-        || ($old['limit']>0 && ($new['limit']===0||$new['limit']>$old['limit']))
-        || $new['used']<$old['used']
-        || ($old['status']!=='active' && $new['status']==='active');
+    return kzmAsWarningRecharged($old,$new);
 }
 function kwClearInactive(&$state) {
-    unset($state['inactive_since'],$state['inactive_notice'],$state['inactive_reason']);
+    unset($state['inactive_since'],$state['inactive_notice'],$state['inactive_reason'],$state['inactive_notice_mode'],$state['auto_wallet']);
 }
 function kwClearMissing(&$state) {
     unset($state['missing_since'],$state['last_missing'],$state['missing_count']);
@@ -342,14 +337,7 @@ function kwObserveMissing(&$state,$now) {
     return (int)$state['missing_count']>=KW_MISSING_COUNT && $now-(int)$state['missing_since']>=KW_MISSING_SPAN;
 }
 function kwInactiveReason($p,$now,$localExpiry=0) {
-    if (($p['kind']??'')!=='found'||!in_array($p['status'],['expired','limited'],true)) return null;
-    // Do not delete a manually disabled or on-hold account, or an account with
-    // valid time/traffic. A future local expiry conflicting with panel expiry
-    // could indicate an unsettled renewal and must be preserved.
-    if ($p['expire']>0 && $p['expire']<=$now && (int)$localExpiry>$now) return null;
-    if ($p['expire']>0 && $p['expire']<=$now) return 'time';
-    if ($p['limit']>0 && $p['used']>=$p['limit'] && $p['reset']==='no_reset') return 'volume';
-    return null;
+    return kzmAsInactiveReason($p,(int)$now,(int)$localExpiry);
 }
 function kwLocalOrder($id,$forUpdate=false) {
     return kwRow("SELECT id,userid,server_id,fileid,remark,uuid,status,date,expire_date,amount,agent_bought
@@ -359,9 +347,7 @@ function kwServer($id) {
     return kwRow('SELECT id,type,panel_url,username,password FROM server_config WHERE id=?','s',(string)$id);
 }
 function kwIdentity($o,$server) {
-    return hash('sha256',json_encode([(string)$o['id'],(string)$o['userid'],(string)$o['server_id'],
-        (string)$o['fileid'],(string)$o['remark'],(string)($o['uuid']??''),(string)($o['date']??''),
-        (string)($server['type']??''),(string)($server['panel_url']??''),(string)($server['username']??'')],JSON_THROW_ON_ERROR));
+    return kzmAsWarnIdentity($o,$server);
 }
 function kwPlanExists($id,$active=false) {
     return kwRow('SELECT id FROM server_plans WHERE id=?'.($active?' AND active=1':''),'s',(string)$id)!==null;
@@ -430,54 +416,63 @@ function kwWarnKeys($o) {
     global $kwBotState;
     $id=(string)$o['id']; $row=[]; $rows=[];
     if (($kwBotState['sellState']??'')==='on' && ((float)$o['amount']>0 || !empty($o['agent_bought']))) {
-        if (($kwBotState['renewAccountState']??'')==='on' && kwPlanExists($o['fileid'],true))
-            $row[]=['text'=>'🔄 تمدید و شارژ مجدد','callback_data'=>'kzmWarnRenew'.$id,'style'=>'success'];
+        $rows[]=[['text'=>'🤖 فعال‌سازی تمدید و افزایش حجم خودکار ⚡️','callback_data'=>'as:menu:'.$id,'style'=>'success']];
+        // Telegram's row array is left-to-right: quota left, renewal right.
         if (($kwBotState['increaseVolumeState']??'')==='on')
             $row[]=['text'=>'📶 افزایش حجم','callback_data'=>'kzmWarnVolume'.$id,'style'=>'success'];
+        if (($kwBotState['renewAccountState']??'')==='on' && kwPlanExists($o['fileid'],true))
+            $row[]=['text'=>'🔄 تمدید و شارژ مجدد','callback_data'=>'kzmWarnRenew'.$id,'style'=>'success'];
         if ($row) $rows[]=$row;
-        if (($kwBotState['increaseTimeState']??'')==='on')
-            $rows[]=[['text'=>'⏳ افزایش مدت','callback_data'=>'kzmWarnDay'.$id,'style'=>'success']];
     }
     $rows[]=[['text'=>'📦 مشاهده سرویس','callback_data'=>'kzmWarnDetails'.$id,'style'=>'primary']];
     $rows[]=[['text'=>'🔙 بازگشت به منوی اصلی','callback_data'=>'mainMenu','style'=>'danger']];
     return $rows;
 }
+function kwEscape($value): string {
+    return htmlspecialchars((string)$value,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8');
+}
+function kwRoutineNotices(array $p,array $state,int $now,bool $autoEnabled): array {
+    if($autoEnabled || ($p['kind']??'')!=='found' || ($p['status']??'')!=='active')return [];
+    $seconds=$p['expire']>0?$p['expire']-$now:null;
+    $left=$p['limit']>0?max(0,$p['limit']-$p['used']):null;
+    $notices=[];
+    if($seconds!==null && $seconds>86400 && $seconds<=3*86400 && empty($state['warn3']))
+        $notices['warn3']=$seconds;
+    $reasons=[];
+    if($seconds!==null && $seconds>0 && $seconds<=86400 && empty($state['warn24']))
+        $reasons['warn24']=max(1,(int)ceil($seconds/3600)).' ساعت';
+    if($left!==null && $left>0 && $left<=2*KW_GIB && empty($state['warnVolume']))
+        $reasons['warnVolume']=number_format($left/KW_GIB,2,'.','').' گیگ';
+    if($reasons)$notices['combined']=$reasons;
+    return $notices;
+}
 function kwNotice3($o,$seconds) {
     $days=max(1,(int)ceil($seconds/86400));
-    return "⚠️ کاربر گرامی،\nاز سرویس اشتراک ".$o['remark']." کمتر از ".$days." روز باقی مانده است.\nلطفا قبل از اتمام اعتبار، اشتراک خود را تمدید کنید.";
+    return "⏳ <b>یادآوری تمدید اشتراک</b>\n\n👤 نام اشتراک: <code>".kwEscape($o['remark'])."</code>\n".
+        "📅 زمان باقی‌مانده: <b>حدود ".$days." روز</b>\n\n".
+        "برای ادامه اتصال، پیش از اتمام اعتبار اشتراک خود را تمدید کنید.\n🤖 برای تمدید بدون نیاز به اقدام دستی، قابلیت خودکار را فعال کنید.";
 }
-function kwNoticeFull($remark,$remaining) {
-    $msg = "⚠️ کاربر گرامی، 
-        از سرویس اشتراک $remark تنها ($remaining) باقی مانده است. 
-لطفا از بخش اکانت های من با استفاده از گزینه تمدید و شارژ مجدد سرویس اشتراک خود را تمدید کنید درصورتی که هنوز زمان سرویس شما تمام نشده میتوانید با گزینه افزایش حجم حجم سرویس خود را به میزان مورد نیاز افزایش دهید .
-
-🚫نکته : بعد از دریافت این اعلان فقط⚠️ ۵ روز ⚠️فرصت دارید اکانت رو تمدید کنید . درصورت باقی ماندن اشتراک بدون حجم یا زمان اکانت از سرور حذف خواهد شد و قابل تمدید نمیباشد .
-
-آموزش تمدید یا شارژ اشتراک : 
-
-اول روی دستور استارت کلیک کنید تا منوی اصلی ربات براتون باز شه 
-👉🏻👉🏻👉🏻 /start  👈🏻👈🏻👈🏻
-
-بعد از باز شدن منوی اصلی حالا روی بخش اکانت های من کلیک کنید ، سپس روی اسم اکانت مورد نظرتون کلیک کنید .
-
-اگر فقط حجم ندارید از گزینه افزایش حجم سرویس استفاده کنید ، اگر زمان شما به اتمام رسیده از گزینه تمدید و شارژ مجدد سرویس استفاده کنید هم زمان و هم حجم شما ریست میشه یعنی اگر سرویس شما یک ماه چهل گیگ باشه مجدد 30 روز و 40 گیگ شارژ میشه سرویستون .";
-    return $msg;
+function kwNoticeFull($remark,array $remaining) {
+    $time=isset($remaining['warn24']);$volume=isset($remaining['warnVolume']);
+    $title=$time&&$volume?'⚠️ اشتراک در آستانه اتمام':($time?'⏰ ۲۴ ساعت یا کمتر تا پایان اشتراک':'📉 هشدار کاهش حجم اشتراک');
+    $msg="<b>".$title."</b>\n\n👤 نام اشتراک: <code>".kwEscape($remark)."</code>";
+    if($time)$msg.="\n📅 زمان باقی‌مانده: <b>".kwEscape($remaining['warn24'])."</b>";
+    if($volume)$msg.="\n📦 حجم باقی‌مانده: <b>".kwEscape($remaining['warnVolume'])."</b>";
+    $msg.="\n\n".($time?'برای جلوگیری از قطع اتصال، اشتراک خود را تمدید کنید.':'برای ادامه اتصال، حجم اشتراک خود را افزایش دهید.');
+    return $msg."\n🤖 می‌توانید تمدید و افزایش حجم خودکار را فعال کنید.";
+}
+function kwNoticeFinal($remark,string $reason) {
+    $why=$reason==='time'?'زمان اشتراک به پایان رسیده است.':'حجم اشتراک به پایان رسیده است.';
+    return "🔴 <b>اتصال اشتراک متوقف شده است</b>\n\n👤 نام اشتراک: <code>".kwEscape($remark)."</code>\n".$why.
+        "\n\n⚠️ <b>۵ روز (۱۲۰ ساعت) فرصت دارید</b> تا اشتراک را تمدید یا در صورت باقی‌ماندن زمان، حجم آن را افزایش دهید.".
+        "\nدر صورت باقی‌ماندن اشتراک بدون اعتبار، پس از این مهلت و تأیید مجدد شرایط، اشتراک از سرور حذف خواهد شد.";
 }
 function kwDeletedText($remark,$reason) {
-    $msg = "⛔️🗑 کاربر گرامی،
-    اشتراک سرویس $remark منقضی شد و از لیست اکانت های من حذف گردید. لطفا از ربات, اشتراک جدید خریداری کنید.
-
-آموزش خرید اشتراک جدید : 
-
-اول روی دستور استارت کلیک کنید تا منوی اصلی ربات براتون باز شه 
-
-👉🏻👉🏻👉🏻 /start  👈🏻👈🏻👈🏻
-
-بعد از باز شدن منوی اصلی حالا روی بخش خرید اکانت جدید کلیک کنید ، سرویس مورد نظرتون رو انتخاب کنید و در انتها روش پرداخت خود را انتخاب و کنید و تمام اشتراک جدید براتون ارسال میشه !";
-    if ($reason==='missing' || $reason==='legacy') {
-        $msg=str_replace("اشتراک سرویس $remark منقضی شد و از لیست اکانت های من حذف گردید.", "اشتراک سرویس $remark دیگر در سرور موجود نیست و از لیست اکانت های من حذف گردید.", $msg);
-    }
-    return $msg;
+    $missing=in_array($reason,['missing','legacy'],true);
+    return "🗑 <b>اشتراک حذف شد</b>\n\n👤 نام اشتراک: <code>".kwEscape($remark)."</code>\n".
+        ($missing?'اشتراک دیگر در سرور موجود نیست و از فهرست اکانت‌های شما حذف شد.':
+            'مهلت تمدید به پایان رسید و اشتراک منقضی‌شده از سرور و فهرست اکانت‌های شما حذف شد.').
+        "\n\nبرای اتصال مجدد می‌توانید اشتراک جدید خریداری کنید.";
 }
 function kwDeletionKeys() {
     global $kwBotState;
@@ -494,7 +489,7 @@ function kwDeliverDeletion($id,$identity,$state,$deletedAt) {
     $reason=$d['reason'];
     if (empty($d['user_sent']) && (int)($d['user_attempts']??0)<5) {
         $d['user_attempts']=(int)($d['user_attempts']??0)+1;
-        $d['user_sent']=kwTelegram($d['uid'],kwDeletedText($d['remark'],$reason),kwDeletionKeys());
+        $d['user_sent']=kwTelegram($d['uid'],kwDeletedText($d['remark'],$reason),kwDeletionKeys(),'HTML');
         $state['deleted']=$d; kwSaveState($id,$identity,$state,$deletedAt,1);
     }
     if (empty($d['admin_sent']) && (int)($d['admin_attempts']??0)<5) {
@@ -558,7 +553,7 @@ function kwCanDeleteNow($o,$server,$identity) {
         !kwPendingPayment($fresh) && !kwDuplicateTarget($fresh,$server);
 }
 function kwProcess($id) {
-    global $kwDry,$dbName;
+    global $kwDry,$dbName,$kwDb;
     $o=kwLocalOrder($id);
     if (!$o) return;
     // This is the same named, per-service mutex used by bot.php payment mutations.
@@ -635,54 +630,67 @@ function kwProcess($id) {
             $o=kwLocalOrder($id);
             if (!$o || kwIdentity($o,$server)!==$identity) return;
         }
-        // Reuse the live warning snapshot; the financial cron independently
-        // rechecks the service under this same lock before any wallet debit.
-        if (!$kwDry && !empty($GLOBALS['kwAutoServiceOrders'][(int)$id])) {
+        // Read consent under the per-service lock (including dry-run).
+        // If the preference table is temporarily unreadable, safely defer this
+        // service instead of issuing an ordinary warning or deleting it.
+        $autoPref=null;
+        if (!empty($GLOBALS['kwAutoServiceTable'])) {
             try {
                 $aid=kzmAsIdentity($o,$server);
-                $due=kzmAsDue($p,$now);
-                if ($due!==null && ((int)$o['amount']>0 || !empty($o['agent_bought']))) {
-                    kwWrite('UPDATE kzm_auto_service SET due_at=IF(due_at=0,?,due_at) WHERE order_id=? AND identity_hash=? AND enabled=1',
-                        'iis',$now,(int)$id,$aid);
-                } else {
-                    kwWrite('UPDATE kzm_auto_service SET due_at=0 WHERE order_id=? AND identity_hash=? AND enabled=1 AND due_at<>0',
-                        'is',(int)$id,$aid);
+                $autoPref=kwRow('SELECT enabled,identity_hash FROM kzm_auto_service WHERE order_id=? AND identity_hash=? AND enabled=1',
+                    'is',(int)$id,$aid);
+                if ($autoPref && !$kwDry) {
+                    $due=kzmAsDue($p,$now);
+                    if ($due!==null && ((int)$o['amount']>0 || !empty($o['agent_bought']))) {
+                        kwWrite('UPDATE kzm_auto_service SET due_at=IF(due_at=0,?,due_at) WHERE order_id=? AND identity_hash=? AND enabled=1',
+                            'iis',$now,(int)$id,$aid);
+                    } else {
+                        kwWrite('UPDATE kzm_auto_service SET due_at=0 WHERE order_id=? AND identity_hash=? AND enabled=1 AND due_at<>0',
+                            'is',(int)$id,$aid);
+                    }
                 }
-            } catch (Throwable $e) { kwLog('Auto service queue deferred for order '.$id); }
+            } catch (Throwable $e) { kwLog('Auto service preference/queue deferred for order '.$id); return; }
         }
+        $autoEnabled=(bool)$autoPref;
         $reason=kwInactiveReason($p,$now,(int)($o['expire_date']??0));
         if ($reason===null) {
             kwClearInactive($state);
-            if ($p['status']==='active') {
-                $seconds=$p['expire']>0?$p['expire']-$now:null;
-                $left=$p['limit']>0?max(0,$p['limit']-$p['used']):null;
-                // 3-day warning is additional. The original Persian warning
-                // and renewal tutorial are kept for 24h and low-traffic notices.
-                if ($seconds!==null && $seconds>86400 && $seconds<=3*86400 && empty($state['warn3'])) {
-                    if (kwTelegram($o['userid'],kwNotice3($o,$seconds),kwWarnKeys($o))) $state['warn3']=$now;
-                }
-                $reasons=[];
-                if ($seconds!==null && $seconds>0 && $seconds<=86400 && empty($state['warn24']))
-                    $reasons['warn24']=max(1,(int)ceil($seconds/3600)).' ساعت';
-                if ($left!==null && $left>0 && $left<=2*KW_GIB && empty($state['warnVolume']))
-                    $reasons['warnVolume']=number_format($left/KW_GIB,2,'.','').' گیگ';
-                // Combine overlapping warnings into a single message.
-                if ($reasons && kwTelegram($o['userid'],kwNoticeFull($o['remark'],implode(' و ',$reasons)),kwWarnKeys($o)))
-                    foreach ($reasons as $flag=>$ignored) $state[$flag]=$now;
-            }
+            $notices=kwRoutineNotices($p,$state,$now,$autoEnabled);
+            if(isset($notices['warn3']) &&
+                kwTelegram($o['userid'],kwNotice3($o,$notices['warn3']),kwWarnKeys($o),'HTML')) $state['warn3']=$now;
+            if(isset($notices['combined']) &&
+                kwTelegram($o['userid'],kwNoticeFull($o['remark'],$notices['combined']),kwWarnKeys($o),'HTML'))
+                foreach($notices['combined'] as $flag=>$ignored)$state[$flag]=$now;
             kwSaveState($id,$identity,$state);
             return;
         }
         if (($state['inactive_reason']??null)!==$reason || empty($state['inactive_since'])) {
             kwClearInactive($state); $state['inactive_since']=$now; $state['inactive_reason']=$reason;
         }
-        if (empty($state['inactive_notice'])) {
-            if (kwTelegram($o['userid'],kwNoticeFull($o['remark'],$reason==='time'?'۰ روز':'۰ گیگ'),kwWarnKeys($o))) $state['inactive_notice']=$now;
+        if ($autoEnabled) {
+            // The payment worker sends the wallet-only final warning and stores
+            // confirmed delivery in this same state under the service mutex.
+            // A previous ordinary final notice is not an auto-wallet notice.
+            if (($state['inactive_notice_mode']??'manual')!=='wallet') unset($state['inactive_notice']);
+        } else {
+            // Switching back to manual mode requires a manual final notice.
+            if (($state['inactive_notice_mode']??'manual')==='wallet') {
+                unset($state['inactive_notice'],$state['inactive_notice_mode'],$state['auto_wallet']);
+            }
+            if (empty($state['inactive_notice']) &&
+                kwTelegram($o['userid'],kwNoticeFinal($o['remark'],$reason),kwWarnKeys($o),'HTML')) {
+                $state['inactive_notice']=$now;
+                $state['inactive_notice_mode']='manual';
+            }
         }
         kwSaveState($id,$identity,$state);
         // Full grace from a successfully delivered final warning. A blocked bot
         // or an ambiguous delivery cannot advance a destructive timer.
         if (empty($state['inactive_notice'])||$now-max((int)$state['inactive_since'],(int)$state['inactive_notice'])<KW_GRACE) return;
+        if ($autoEnabled) {
+            $wallets=kwRows('SELECT wallet FROM users WHERE userid=?','s',(string)$o['userid']);
+            if(count($wallets)!==1 || !kzmAsWalletDeleteEligible($state,$p,(int)$wallets[0]['wallet'],time())) return;
+        }
         if (!kwCanDeleteNow($o,$server,$identity)) return;
         // Immediately re-read the actual panel before destructive operations.
         $verify=kwSnapshot(kwPanelRequest($server,(string)$o['remark']),(string)$o['remark']);
@@ -694,16 +702,32 @@ function kwProcess($id) {
             kwSaveState($id,$identity,$state); kwLog('Changed/uncertain service; deletion cancelled '.$id); return;
         }
         if ($kwDry) { kwLog('DRY-RUN: would DELETE verified inactive panel user for order '.$id); return; }
-        $result=kwPanelRequest($server,(string)$o['remark'],'DELETE');
-        if (!empty($result['error']) || !(($result['status']>=200&&$result['status']<300)||kwIsMissing($result))) {
-            kwLog('Panel DELETE unsuccessful/uncertain; local order kept '.$id);
-            return;
-        }
-        // A non-null API response is not proof of deletion. The following,
-        // separately authenticated GET must return the exact 404 detail.
-        $after=kwPanelRequest($server,(string)$o['remark']);
-        if (!kwIsMissing($after)) {
-            kwLog('Panel deletion not independently confirmed; local order kept '.$id); return;
+        $walletTx=false;
+        try {
+            if ($autoEnabled) {
+                // Rare deletion only: serialize the final wallet check with
+                // top-ups or debits until the remote deletion is confirmed.
+                $kwDb->begin_transaction();$walletTx=true;
+                $wallets=kwRows('SELECT wallet FROM users WHERE userid=? FOR UPDATE','s',(string)$o['userid']);
+                if(count($wallets)!==1 || !kzmAsWalletDeleteEligible($state,$verify,(int)$wallets[0]['wallet'],time()) ||
+                    !kwCanDeleteNow($o,$server,$identity)) {
+                    kwLog('Auto service wallet changed/verification stale; deletion deferred '.$id);return;
+                }
+            }
+            $result=kwPanelRequest($server,(string)$o['remark'],'DELETE');
+            if (!empty($result['error']) || !(($result['status']>=200&&$result['status']<300)||kwIsMissing($result))) {
+                kwLog('Panel DELETE unsuccessful/uncertain; local order kept '.$id);
+                return;
+            }
+            // Separately authenticated GET must return the exact 404 detail.
+            $after=kwPanelRequest($server,(string)$o['remark']);
+            if (!kwIsMissing($after)) {
+                kwLog('Panel deletion not independently confirmed; local order kept '.$id); return;
+            }
+        } finally {
+            // Read-only transaction: release the wallet lock before the
+            // existing local cleanup transaction. No balance was changed.
+            if($walletTx)$kwDb->rollback();
         }
         kwCleanupLocal($o,$server,$identity,$reason);
     } finally { kwRelease($lock); }
@@ -765,7 +789,8 @@ function kwMain() {
         $kwBotState=json_decode((string)($setting['value']??''),true);
         if (!is_array($kwBotState)) $kwBotState=[];
         $GLOBALS['kwAutoServiceOrders']=[];
-        if (!$kwDry && kwRow("SELECT 1 AS present FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='kzm_auto_service' AND ENGINE='InnoDB'")) {
+        $GLOBALS['kwAutoServiceTable']=(bool)kwRow("SELECT 1 AS present FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='kzm_auto_service'");
+        if (!$kwDry && $GLOBALS['kwAutoServiceTable']) {
             foreach(kwRows('SELECT order_id FROM kzm_auto_service WHERE enabled=1') as $a)
                 $GLOBALS['kwAutoServiceOrders'][(int)$a['order_id']]=true;
         }

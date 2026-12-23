@@ -106,6 +106,20 @@ function kzmAsPending(array $o): bool {
     }
     return false;
 }
+// A lower panel expiry right after a paid renewal could be a stale read.
+// In that case wait rather than buy the same renewal again. Check completion
+// time as well as request time, since manual receipt approval may be delayed.
+function kzmAsRecentRenewal(array $o): bool {
+    $cutoff=time()-600;
+    return (bool)kzmRRows("SELECT p.id FROM pays p
+        LEFT JOIN kzm_payment_log l ON l.pay_id=p.id
+        LEFT JOIN kzm_reward_sales r ON r.pay_id=p.id
+        WHERE p.user_id=? AND p.state IN ('paid','approved','paid_with_wallet')
+        AND ((p.type='RENEW_ACCOUNT' AND p.plan_id=?) OR
+             (p.type='RENEW_SCONFIG' AND BINARY JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(p.description),p.description,'{}'),'$.remark'))=BINARY ?))
+        AND (p.request_date>=? OR UNIX_TIMESTAMP(l.updated_at)>=? OR UNIX_TIMESTAMP(r.completed_at)>=?)
+        LIMIT 1",'sisiii',(string)$o['userid'],(int)$o['id'],(string)$o['remark'],$cutoff,$cutoff,$cutoff);
+}
 function kzmAsKeys(int $oid): array {
     return [
         [['text'=>'✅ فعال‌سازی','callback_data'=>'as:on:'.$oid,'style'=>'success']],
@@ -358,12 +372,27 @@ function kzmAsProcess(array $pref): void {
         if(!kzmAsAllowed($botState,'renew')&&!kzmAsAllowed($botState,'volume')){
             kzmAsWrite('UPDATE kzm_auto_service SET next_try=? WHERE order_id=?','ii',time()+60,$oid);return;
         }
-        $snap=kzmAsSnapshot(getMarzbanUser((int)$o['server_id'],$o['remark']),$o);
+        $snap=kzmAsSnapshot(getMarzbanUser((int)$o['server_id'],$o['remark']),$o,true);
         if(!$snap){
             kzmAsWrite('UPDATE kzm_auto_service SET next_try=? WHERE order_id=?','ii',time()+60,$oid);return;
         }
         $kind=kzmAsDue($snap,time());
         if($kind===null){kzmAsWrite('UPDATE kzm_auto_service SET due_at=0 WHERE order_id=?','i',$oid);return;}
+        if(kzmAsExpiryBehindLocal($snap,$o,time())){
+            // The admin may have intentionally shortened this user's expiry
+            // in Marzban. Confirm twice under the shared service lock, and
+            // never override the recent-payment or pending-payment protections.
+            // Keep the longer local expiry for deletion safety until a
+            // successful renewal establishes a new local expiry.
+            if(kzmAsRecentRenewal($o)){
+                kzmAsWrite('UPDATE kzm_auto_service SET next_try=? WHERE order_id=?','ii',time()+60,$oid);return;
+            }
+            $confirmed=kzmAsSnapshot(getMarzbanUser((int)$o['server_id'],$o['remark']),$o,true);
+            if(!$confirmed || !kzmAsSameBillingSnapshot($snap,$confirmed) || kzmAsDue($confirmed,time())!==$kind){
+                kzmAsWrite('UPDATE kzm_auto_service SET next_try=? WHERE order_id=?','ii',time()+60,$oid);return;
+            }
+            $snap=$confirmed;
+        }
         if(!kzmAsAllowed($botState,$kind)){
             kzmAsDefer($pref,$o,'disabled','خرید خودکار فعلاً در تنظیمات ربات غیرفعال است.',300);return;
         }

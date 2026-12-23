@@ -2149,8 +2149,10 @@ function editMarzbanConfig($server_id, $info, $token = null, ?array $autoGuard =
             return (object)['success'=>false,'reason'=>'auto_snapshot_changed'];
     }
 
-    // ✅ اگر کاربر disabled بود، اول active کن
-    if(isset($configInfo->status) && $configInfo->status !== "active"){
+    // Manual callers retain the original enable path. For automatic
+    // top-up/renewal, the final PUT sets active with the NEW expiry/quota:
+    // do not first try enabling an expired/limited user with old values.
+    if($autoGuard===null && isset($configInfo->status) && $configInfo->status !== "active"){
         $enableFields = array(
             "inbounds" => $configInfo->inbounds ?? [],
             "proxies" => $configInfo->proxies ?? [],
@@ -2240,6 +2242,8 @@ function editMarzbanConfig($server_id, $info, $token = null, ?array $autoGuard =
         return kzmMarzbanMutationFailure($response,$detail,'edit_failed');
     }
 
+    if($autoGuard!==null && ($response->username??null)!==$remark)
+        return kzmMarzbanMutationFailure($response,'Unexpected user identity in edit response','edit_identity_mismatch');
     return (object) ['success'=>true,'expire'=>property_exists($response,'expire')?(int)$response->expire:null,'data_limit'=>property_exists($response,'data_limit')?(int)$response->data_limit:null];
 }
 

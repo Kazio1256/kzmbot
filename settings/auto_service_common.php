@@ -71,7 +71,13 @@ function kzmAsDue(array $p,int $now): ?string {
     if ($p['status']!=='expired' && $p['limit']>0 && $p['limit']-$p['used']<=2*1073741824) return 'volume';
     return null;
 }
-function kzmAsSnapshot($live,array $o): ?array {
+// Shorter expiry is normally rejected. Only the locked automatic worker may
+// accept a deliberate panel-side reduction after independent confirmation.
+function kzmAsExpiryBehindLocal(array $snap,array $o,int $now): bool {
+    return $snap['expire']>0 && (int)$o['expire_date']>$now &&
+        $snap['expire']+60<(int)$o['expire_date'];
+}
+function kzmAsSnapshot($live,array $o,bool $allowShortened=false): ?array {
     if (!is_object($live) || isset($live->detail) || ($live->username??null)!==(string)$o['remark'] ||
         !isset($live->status,$live->used_traffic) || !property_exists($live,'expire') || !property_exists($live,'data_limit')) return null;
     $out=['kind'=>'found','status'=>$live->status];
@@ -86,9 +92,16 @@ function kzmAsSnapshot($live,array $o): ?array {
     $created=is_string($live->created_at??null)?strtotime($live->created_at):false;
     if ($created===false || (int)$o['date']<=0 || abs($created-(int)$o['date'])>86400) return null;
     // Do not charge a possibly stale panel against a more recent local renewal.
-    if ($out['expire']>0 && (int)$o['expire_date']>time() && $out['expire']+60<(int)$o['expire_date']) return null;
+    if (!$allowShortened && kzmAsExpiryBehindLocal($out,$o,time())) return null;
     $out['created']=$created;
     $out['created_text']=$live->created_at;
     $out['reset']=is_string($live->data_limit_reset_strategy??null)?$live->data_limit_reset_strategy:'unknown';
     return $out;
+}
+// Two fresh panel reads must agree on identity and mutable billing fields.
+// Usage may advance naturally between the requests.
+function kzmAsSameBillingSnapshot(array $first,array $second): bool {
+    foreach(['created','status','expire','limit','reset'] as $field)
+        if($first[$field]!==$second[$field])return false;
+    return $second['used']>=$first['used'];
 }
