@@ -41,6 +41,7 @@ function kzmButtonStyle($button, $buttonValues = []){
     $url = (string)($button['url'] ?? '');
 
     if (preg_match('/^(?:admSvc|rnSvc)/D',$callback) && in_array($button['style']??null,['success','danger','primary'],true)) return $button['style'];
+    if (str_starts_with($callback,'as:') && in_array($button['style']??null,['success','danger','primary'],true)) return $button['style'];
     // New card-management buttons may opt into the existing color palette.
     if(str_starts_with($callback,'mc:a:') && in_array($button['style']??null,['success','danger','primary'],true)) return $button['style'];
     // These are table cells and informational buttons, not actions.
@@ -1493,6 +1494,7 @@ function getOrderDetailKeys($from_id,$id,$offset=0){
 
 <code>".$escape($link)."</code>";$shown++;}
     $nav=[];if($offset>0)$nav[]=['text'=>'◀','callback_data'=>"refreshOrderDetails{$id}_".max(0,$offset-3)];if($shown>0&&$offset+$shown<count($links))$nav[]=['text'=>'▶','callback_data'=>"refreshOrderDetails{$id}_".($offset+$shown)];if($nav)$rows[]=$nav;
+    if($paid && (int)$o['status']===1)$rows[]=[['text'=>'🤖 فعال‌سازی تمدید و افزایش حجم خودکار ⚡️','callback_data'=>'as:menu:'.$id,'style'=>'primary']];
     if($found){
         if($paid&&($botState['renewAccountState']??'off')==='on')$rows[]=[['text'=>$buttonValues['renew_config'],'callback_data'=>"renewAccount$id"]];
         $r=[];if($paid&&($botState['increaseVolumeState']??'off')==='on')$r[]=['text'=>$buttonValues['increase_config_volume'],'callback_data'=>"increaseAVolume$id"];if($paid&&($botState['increaseTimeState']??'off')==='on')$r[]=['text'=>$buttonValues['increase_config_days'],'callback_data'=>"increaseADay$id"];if($r)$rows[]=$r;
@@ -2097,7 +2099,7 @@ function kzmMarzbanMutationFailure($response,$detail,string $reason) {
         'http_code'=>(int)($response->http_code??0),'curl_errno'=>(int)($response->curl_errno??0)];
 }
 
-function editMarzbanConfig($server_id, $info, $token = null){
+function editMarzbanConfig($server_id, $info, $token = null, ?array $autoGuard = null){
     global $connection;
 
     // گرفتن اطلاعات سرور
@@ -2129,6 +2131,22 @@ function editMarzbanConfig($server_id, $info, $token = null){
     if(!is_object($configInfo) || isset($configInfo->detail) || !isset($configInfo->username)){
         $detail = $configInfo->detail ?? "User not found";
         return kzmMarzbanMutationFailure($configInfo,$detail,'get_user_failed');
+    }
+
+    // Automatic purchases must not mutate a manually disabled/replaced or
+    // changed account after quoting. Manual callers retain existing behavior.
+    if($autoGuard!==null){
+        $created=is_string($configInfo->created_at??null)?strtotime($configInfo->created_at):false;
+        $freshUsed=filter_var($configInfo->used_traffic??null,FILTER_VALIDATE_INT);
+        $freshPolicy=['kind'=>'found','status'=>$configInfo->status??'','expire'=>(int)($configInfo->expire??0),'limit'=>(int)($configInfo->data_limit??0),'used'=>$freshUsed];
+        $plannedKind=isset($info['days'])?'renew':'volume';
+        if($freshUsed===false || $freshUsed<0 || kzmAsDue($freshPolicy,time())!==$plannedKind ||
+            ($configInfo->username??null)!==$remark || $created!==$autoGuard['created'] ||
+            ($configInfo->status??null)!==$autoGuard['status'] ||
+            (int)($configInfo->expire??0)!==$autoGuard['expire'] ||
+            (int)($configInfo->data_limit??0)!==$autoGuard['limit'] ||
+            !in_array($configInfo->status,['active','limited','expired'],true))
+            return (object)['success'=>false,'reason'=>'auto_snapshot_changed'];
     }
 
     // ✅ اگر کاربر disabled بود، اول active کن
@@ -2222,7 +2240,7 @@ function editMarzbanConfig($server_id, $info, $token = null){
         return kzmMarzbanMutationFailure($response,$detail,'edit_failed');
     }
 
-    return (object) ['success'=>true,'expire'=>isset($response->expire)?(int)$response->expire:null];
+    return (object) ['success'=>true,'expire'=>property_exists($response,'expire')?(int)$response->expire:null,'data_limit'=>property_exists($response,'data_limit')?(int)$response->data_limit:null];
 }
 
 
