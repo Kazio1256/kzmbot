@@ -49,7 +49,7 @@ if ($kwWeb) {
     if (function_exists('ignore_user_abort')) ignore_user_abort(true);
 }
 if (!$kwWeb && in_array('--help', $argv??[], true)) {
-    echo "Usage: php warnusers.php [--dry-run] [--audit-legacy]\n";
+    echo "Usage: php warnusers.php [--dry-run] [--audit-legacy] [--single]\n";
     exit(0);
 }
 define('KW_GRACE', 5*86400);            // 5 days after confirmed final warning
@@ -58,7 +58,12 @@ define('KW_MISSING_INTERVAL', 600);     // separate observations, at least 10 mi
 define('KW_MISSING_COUNT', 3);
 define('KW_LEGACY_AGE', 7*86400);       // old local-only orphan, never a new order
 define('KW_LEGACY_SPAN', 1800);
-define('KW_BATCH', 100);
+define('KW_BATCH', 100);                // old single-read fallback budget
+define('KW_BULK_PAGE', 100);
+define('KW_BULK_ORDER_LIMIT', 1000);    // upper bound per scan, still time-limited
+define('KW_BULK_QUERY_BYTES', 3500);    // bound URL length incl. encoded usernames
+define('KW_BULK_MAX_AGE', 20);         // never use a long-lived panel snapshot
+define('KW_BULK_MAX_REQUESTS', 30);
 define('KW_TIME_BUDGET', 50);
 define('KW_GIB', 1073741824);
 define('KZM_WARN_AUTO_INCLUDED',true);
@@ -110,11 +115,11 @@ function kwSaveState($id,$identity,$state,$deletedAt=0,$pending=0) {
         VALUES(?,?,?,?,?) ON DUPLICATE KEY UPDATE identity_hash=VALUES(identity_hash),state_json=VALUES(state_json),deleted_at=VALUES(deleted_at),notify_pending=VALUES(notify_pending)",
         'sssii',(string)$id,$identity,$json,$deletedAt,$pending);
 }
-function kwHttp($url,$method,$headers=[],$body=null) {
+function kwHttp($url,$method,$headers=[],$body=null,$timeout=12) {
     $curl=curl_init($url);
     if ($curl===false) return ['status'=>0,'error'=>1,'json'=>null];
     $opts=[CURLOPT_RETURNTRANSFER=>true,CURLOPT_CUSTOMREQUEST=>$method,
-        CURLOPT_HTTPHEADER=>$headers,CURLOPT_CONNECTTIMEOUT=>5,CURLOPT_TIMEOUT=>12,
+        CURLOPT_HTTPHEADER=>$headers,CURLOPT_CONNECTTIMEOUT=>min(5,$timeout),CURLOPT_TIMEOUT=>$timeout,
         CURLOPT_SSL_VERIFYPEER=>true,CURLOPT_SSL_VERIFYHOST=>2,CURLOPT_FOLLOWLOCATION=>false];
     if ($body!==null) $opts[CURLOPT_POSTFIELDS]=$body;
     curl_setopt_array($curl,$opts);
@@ -313,6 +318,133 @@ function kwSnapshot($res,$remark) {
     return ['kind'=>'found','status'=>$d['status'],'expire'=>$expire,'limit'=>$limit,'used'=>$used,
         'created'=>is_string($d['created_at']??null)?$d['created_at']:'',
         'reset'=>is_string($d['data_limit_reset_strategy']??null)?$d['data_limit_reset_strategy']:'unknown'];
+}
+// Bulk GET is a read optimization only. Never infer a missing user from
+// absence in a list; each absent/invalid record falls back to the existing
+// individual GET/404 confirmation path. No persistent cache of panel data.
+function kwBulkKey(string $name): string {return 'u:'.$name;}
+function kwBulkQueries(array $names): array {
+    $out=[];$group=[];$bytes=0;$seen=[];
+    foreach($names as $name){
+        $name=(string)$name;$key=kwBulkKey($name);
+        if($name==='' || isset($seen[$key]))continue;
+        $seen[$key]=true;$part='&username='.rawurlencode($name);$n=strlen($part);
+        if($n>KW_BULK_QUERY_BYTES)continue; // unusual username: single read
+        if($group&&(count($group)>=KW_BULK_PAGE||$bytes+$n>KW_BULK_QUERY_BYTES)){
+            $out[]=$group;$group=[];$bytes=0;
+        }
+        $group[]=$name;$bytes+=$n;
+    }
+    if($group)$out[]=$group;
+    return $out;
+}
+function kwBulkUrl(string $panel,array $names): string {
+    $url=$panel.'/api/users?offset=0&limit='.count($names);
+    // FastAPI List[str] uses repeated unindexed query keys, NOT username[0].
+    foreach($names as $name)$url.='&username='.rawurlencode((string)$name);
+    return $url;
+}
+function kwBulkParse(array $res,array $names): ?array {
+    if(!empty($res['error'])||($res['status']??0)!==200)return null;
+    $d=$res['json']??null;
+    if(!is_array($d)||!isset($d['users'],$d['total'])||!is_array($d['users'])||
+        !array_is_list($d['users']))return null;
+    $total=kwUInt($d['total']);
+    if($total===null||$total!==count($d['users'])||$total>count($names))return null;
+    $wanted=[];foreach($names as $name)$wanted[kwBulkKey((string)$name)]=true;
+    $snapshots=[];
+    foreach($d['users'] as $user){
+        if(!is_array($user)||!is_string($user['username']??null))return null;
+        $name=$user['username'];$key=kwBulkKey($name);
+        // Reject unfiltered, truncated, duplicate, malformed or foreign rows.
+        if(!isset($wanted[$key])||isset($snapshots[$key]))return null;
+        $snap=kwSnapshot(['status'=>200,'error'=>false,'json'=>$user],$name);
+        if($snap['kind']!=='found')return null;
+        $snapshots[$key]=$snap;
+    }
+    return $snapshots;
+}
+function kwBulkServerKey(array $server): string {
+    return hash('sha256',json_encode([(string)$server['id'],(string)$server['type'],
+        (string)$server['panel_url'],(string)$server['username'],(string)$server['password']],JSON_THROW_ON_ERROR));
+}
+function kwBulkRequest(array $server,array $names,float $deadline): ?array {
+    $panel=kwPanelUrl($server['panel_url']??'');
+    if($panel===null||!$names)return null;
+    $token=kwToken($server);if($token===null)return null;
+    $url=kwBulkUrl($panel,$names);
+    $left=(int)floor($deadline-microtime(true));
+    if($left<1)return null;
+    $res=kwHttp($url,'GET',['Accept: application/json','Authorization: Bearer '.$token],null,min(6,$left));
+    if(empty($res['error'])&&$res['status']===401){
+        $token=kwToken($server,$token);
+        if($token===null)return null;
+        $left=(int)floor($deadline-microtime(true));
+        if($left<1)return null;
+        $res=kwHttp($url,'GET',['Accept: application/json','Authorization: Bearer '.$token],null,min(6,$left));
+        if(empty($res['error'])&&$res['status']===401)kwToken($server,$token,true);
+    }
+    return kwBulkParse($res,$names);
+}
+// Prefetch only usernames already owned by active bot orders; bind each result
+// to the exact order, panel credentials and fetch time. Limit requests per run.
+function kwBulkPrepare(array $rows,float $deadline): array {
+    if(!empty($GLOBALS['kwSingleOnly']))return [];
+    $groups=[];$out=[];
+    foreach($rows as $row){
+        if((string)($row['remark']??'')==='')continue;
+        $groups[(string)$row['server_id']][]=$row;
+    }
+    foreach($groups as $sid=>$orders){
+        if(microtime(true)+1>=$deadline || (int)($GLOBALS['kwBulkUnsupported'][$sid]??0)>time())continue;
+        try {
+            $server=kwServer($sid);
+            if(!$server||strtolower((string)$server['type'])!=='marzban')continue;
+            $serverKey=kwBulkServerKey($server);
+        } catch(Throwable $e){
+            $GLOBALS['kwBulkUnsupported'][$sid]=time()+300;
+            kwLog('Bulk server lookup deferred; using individual fallback for server '.$sid);
+            continue;
+        }
+        $byName=[];
+        foreach($orders as $o)$byName[kwBulkKey((string)$o['remark'])][]=$o;
+        foreach(kwBulkQueries(array_column($orders,'remark')) as $names){
+            if(microtime(true)+1>=$deadline || $GLOBALS['kwBulkRequests']>=KW_BULK_MAX_REQUESTS)break;
+            $GLOBALS['kwBulkRequests']++;
+            $fetched=microtime(true);
+            try {$result=kwBulkRequest($server,$names,$deadline);}
+            catch(Throwable $e){$result=null;}
+            if($result===null||$result===[]){
+                // Back off for five minutes instead of probing a broken endpoint on every order or cron.
+                $GLOBALS['kwBulkUnsupported'][$sid]=time()+300;
+                kwLog('Bulk panel read unavailable; using bounded individual fallback for server '.$sid);
+                break;
+            }
+            foreach($result as $nameKey=>$snap)
+                foreach($byName[$nameKey]??[] as $o)
+                    $out[(string)$o['id']]=['order'=>$o,'server_key'=>$serverKey,'fetched'=>$fetched,'snapshot'=>$snap];
+        }
+    }
+    return $out;
+}
+// A bulk snapshot can only fast-path a normal, healthy service. Fresh single
+// GET happens under the service mutex before any due warnings, recharging
+// history, expiry synchronization, destructive path or uncertain identity.
+function kwBulkUsable(?array $entry,array $o,array $server,array $state,int $now,float $clock): bool {
+    if(!$entry||$clock-$entry['fetched']>KW_BULK_MAX_AGE || $clock<$entry['fetched'] ||
+        !kwSameOrder($entry['order'],$o) || $entry['server_key']!==kwBulkServerKey($server))return false;
+    $p=$entry['snapshot'];
+    if(($p['kind']??'')!=='found'||$p['status']!=='active')return false;
+    if($p['expire']>0&&($p['expire']<=$now||$p['expire']!==(int)$o['expire_date']))return false;
+    if($p['limit']>0&&$p['used']>=$p['limit'])return false;
+    // A warning already delivered for this cycle does not require polling
+    // the same user individually every minute. Any NEW routine warning does.
+    if(kwRoutineNotices($p,$state,$now,false))return false;
+    // Creation timestamp must be verified by the ordinary policy below.
+    $created=$p['created']!==''?strtotime($p['created']):false;
+    if($created===false||(int)($o['date']??0)<=0||abs($created-(int)$o['date'])>86400)return false;
+    if(!empty($state['missing_count'])||!empty($state['inactive_since'])||kwRecharged($state['snapshot']??null,$p))return false;
+    return true;
 }
 function kwRecharged($old,$new) {
     return kzmAsWarningRecharged($old,$new);
@@ -552,7 +684,7 @@ function kwCanDeleteNow($o,$server,$identity) {
     return kwSameOrder($o,$fresh) && kwIdentity($fresh,kwServer($fresh['server_id']))===$identity &&
         !kwPendingPayment($fresh) && !kwDuplicateTarget($fresh,$server);
 }
-function kwProcess($id) {
+function kwProcess($id,?array $bulk=null) {
     global $kwDry,$dbName,$kwDb;
     $o=kwLocalOrder($id);
     if (!$o) return;
@@ -582,7 +714,13 @@ function kwProcess($id) {
         }
         unset($state['legacy_since']);
         if (kwDuplicateTarget($o,$server)) { kwLog('Ambiguous shared panel username; retained order '.$id); return; }
-        $p=kwSnapshot(kwPanelRequest($server,(string)$o['remark']),(string)$o['remark']);
+        if(kwBulkUsable($bulk,$o,$server,$state,$now,microtime(true))){
+            $p=$bulk['snapshot'];
+            $GLOBALS['kwBulkHits']=($GLOBALS['kwBulkHits']??0)+1;
+        }else{
+            $GLOBALS['kwSingleReads']=($GLOBALS['kwSingleReads']??0)+1;
+            $p=kwSnapshot(kwPanelRequest($server,(string)$o['remark']),(string)$o['remark']);
+        }
         if ($p['kind']==='unknown') {
             kwClearMissing($state); kwClearInactive($state);
             kwSaveState($id,$identity,$state);
@@ -732,6 +870,13 @@ function kwProcess($id) {
         kwCleanupLocal($o,$server,$identity,$reason);
     } finally { kwRelease($lock); }
 }
+function kwScanMayContinue(int $processed,float $deadline): bool {
+    if(microtime(true)>=$deadline || $processed>=KW_BULK_ORDER_LIMIT ||
+        ($GLOBALS['kwSingleReads']??0)>=KW_BATCH)return false;
+    // Explicit single-read mode and a run with no usable bulk results retain
+    // the original cap on attempted orders (including legacy rows).
+    return $processed<KW_BATCH || (empty($GLOBALS['kwSingleOnly']) && ($GLOBALS['kwBulkHits']??0)>0);
+}
 function kwMain() {
     global $kwDb,$kwDry,$kwBotState,$dbName,$dbUserName,$dbPassword,$botToken,$admin;
     $args=PHP_SAPI==='cli'?($GLOBALS['argv']??[]):[];
@@ -804,52 +949,83 @@ function kwMain() {
                 } catch (Throwable $e) { kwLog('Notification retry deferred for '.$pending['order_id']); }
             }
         }
-        // Prioritize opted-in services inside the existing batch/time limit.
-        // Round-robin priority cursor avoids starving either group; no double
-        // panel reads for orders also encountered in the ordinary scan.
+        // Round-robin priority and ordinary scans share the old 50-second
+        // budget. Normal healthy services can now advance in 100-row pages;
+        // at most 100 initial individual reads even on an unsupported panel.
+        $GLOBALS['kwSingleOnly']=in_array('--single',$args,true);
+        $GLOBALS['kwBulkUnsupported']=is_array($cursor['bulk_unsupported_until']??null)?
+            array_filter($cursor['bulk_unsupported_until'],static fn($t)=>(int)$t>time()):[];
+        $GLOBALS['kwBulkRequests']=0;
+        $GLOBALS['kwBulkHits']=0;
+        $GLOBALS['kwSingleReads']=0;
+        $columns='o.id,o.userid,o.server_id,o.fileid,o.remark,o.uuid,o.status,o.date,o.expire_date,o.amount,o.agent_bought';
+        $deadline=$start+KW_TIME_BUDGET;
         $priorityDone=[];
         if (!$kwDry && $GLOBALS['kwAutoServiceOrders'] && microtime(true)-$start<15) {
             $autoLast=max(0,(int)($cursor['auto_last']??0));
-            $priority=kwRows('SELECT a.order_id AS id FROM kzm_auto_service a JOIN orders_list o ON o.id=a.order_id
+            $priority=kwRows('SELECT '.$columns.' FROM kzm_auto_service a JOIN orders_list o ON o.id=a.order_id
                 WHERE a.enabled=1 AND o.status=1 AND a.order_id>? ORDER BY a.order_id LIMIT 25','i',$autoLast);
             if(!$priority && $autoLast>0){
                 $cursor['auto_last']=0;
-                $priority=kwRows('SELECT a.order_id AS id FROM kzm_auto_service a JOIN orders_list o ON o.id=a.order_id
+                $priority=kwRows('SELECT '.$columns.' FROM kzm_auto_service a JOIN orders_list o ON o.id=a.order_id
                     WHERE a.enabled=1 AND o.status=1 ORDER BY a.order_id LIMIT 25');
             }
+            $bulk=kwBulkPrepare($priority,min($deadline,$start+15));
             foreach($priority as $row){
-                if(microtime(true)-$start>=15)break;
+                if(microtime(true)-$start>=15||$GLOBALS['kwSingleReads']>=KW_BATCH)break;
                 $id=(string)$row['id'];
-                try { kwProcess($id); }
+                try { kwProcess($id,$bulk[$id]??null); }
                 catch(Throwable $e){kwLog('Priority order '.$id.' safely deferred');}
                 $priorityDone[$id]=true;
                 $cursor['auto_last']=(int)$id;
-                kwSaveState(0,$cursorIdentity,$cursor);
             }
+            $cursor['bulk_unsupported_until']=$GLOBALS['kwBulkUnsupported'];
+            kwSaveState(0,$cursorIdentity,$cursor);
+            unset($bulk);
         }
         $last=(string)($cursor['last']??'0');
         if (!preg_match('/^[0-9]+$/D',$last)) $last='0';
-        $batch=kwRows('SELECT id FROM orders_list WHERE status=1 AND id>? ORDER BY id ASC LIMIT ?','si',$last,KW_BATCH);
-        if (!$batch && $last!=='0') {
-            if (!$kwDry) { $cursor['last']='0'; kwSaveState(0,$cursorIdentity,$cursor); }
-            $batch=kwRows('SELECT id FROM orders_list WHERE status=1 AND id>0 ORDER BY id ASC LIMIT ?','i',KW_BATCH);
-        }
+        $initialLast=$last;$wrapped=false;
         $processed=count($priorityDone);
-        foreach ($batch as $row) {
-            if ($processed>=KW_BATCH || ($processed>0 && microtime(true)-$start>KW_TIME_BUDGET)) break;
-            $id=(string)$row['id'];
-            if(isset($priorityDone[$id])){
-                if(!$kwDry){$cursor['last']=$id;kwSaveState(0,$cursorIdentity,$cursor);}
+        // A read-only --dry-run follows the same bulk path, but never saves
+        // cursor/state, mutates services, queues purchases or sends messages.
+        while(kwScanMayContinue($processed,$deadline)){
+            $batch=$wrapped?
+                kwRows('SELECT '.$columns.' FROM orders_list o WHERE o.status=1 AND o.id>? AND o.id<=? ORDER BY o.id LIMIT ?',
+                    'ssi',$last,$initialLast,KW_BULK_PAGE):
+                kwRows('SELECT '.$columns.' FROM orders_list o WHERE o.status=1 AND o.id>? ORDER BY o.id LIMIT ?',
+                    'si',$last,KW_BULK_PAGE);
+            if(!$batch){
+                if($wrapped||$initialLast==='0')break;
+                $wrapped=true;$last='0';$cursor['last']='0';
+                if(!$kwDry)kwSaveState(0,$cursorIdentity,$cursor);
                 continue;
             }
-            try { kwProcess($id); }
-            catch (Throwable $e) { kwLog('Order '.$id.' safely deferred: '.get_class($e).' / '.$e->getCode()); }
-            // Advance by immutable primary key, not OFFSET over a mutable result.
-            // A failed row is retried at the next full scan.
-            if (!$kwDry) { $cursor['last']=$id; kwSaveState(0,$cursorIdentity,$cursor); }
-            $processed++;
+            $candidates=array_values(array_filter($batch,static fn($r)=>!isset($priorityDone[(string)$r['id']])));
+            $bulk=kwBulkPrepare($candidates,$deadline);
+            $stopped=false;
+            foreach($batch as $row){
+                if(!kwScanMayContinue($processed,$deadline)){
+                    $stopped=true;break;
+                }
+                $id=(string)$row['id'];
+                if(!isset($priorityDone[$id])){
+                    try { kwProcess($id,$bulk[$id]??null); }
+                    catch (Throwable $e) { kwLog('Order '.$id.' safely deferred: '.get_class($e).' / '.$e->getCode()); }
+                    $processed++;
+                }
+                // Cursor moves only past rows actually attempted (or completed
+                // in the priority pass). Stop/wrap cannot silently skip a row.
+                $last=$id;$cursor['last']=$id;
+            }
+            $cursor['bulk_unsupported_until']=$GLOBALS['kwBulkUnsupported'];
+            if(!$kwDry)kwSaveState(0,$cursorIdentity,$cursor);
+            unset($bulk);
+            if($stopped)break;
         }
-        kwLog(($kwDry?'DRY-RUN ':'').'checked '.$processed.' order(s).');
+        kwLog(($kwDry?'DRY-RUN ':'').'checked '.$processed.' order(s). Bulk requests: '.$GLOBALS['kwBulkRequests'].
+            ', bulk snapshots used: '.$GLOBALS['kwBulkHits'].', individual service reads: '.$GLOBALS['kwSingleReads'].
+            ', elapsed: '.round(microtime(true)-$start,2).'s.');
     } finally { kwRelease($globalLock); $kwDb->close(); }
 }
 if (!defined('KZM_WARN_TEST')) {
