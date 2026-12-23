@@ -4,14 +4,124 @@ set -Eeuo pipefail
 umask 077
 [[ $(id -u) == 0 ]] || { echo "Run as root."; exit 1; }
 target=/var/www/html/wizwizxui-timebot
-[[ ! -e "$target" ]] || { echo "Bot already installed. Use update.sh."; exit 1; }
+mode="${1:-}"
+[[ $# -le 1 && ( -z "$mode" || "$mode" == --change-db-login ) ]] || {
+  echo "Usage: wizwiz.sh [--change-db-login]" >&2; exit 1;
+}
 exec 9>/run/lock/midgard-deploy.lock
 flock -n 9 || { echo "Another deployment is running."; exit 1; }
+
+# Database credentials are chosen by the operator. Read them without echoing
+# passwords, and quote SQL strings with NO_BACKSLASH_ESCAPES for this session.
+read_db_credentials() {
+  local confirmation
+  while true; do
+    read -r -p 'MySQL username (3-32 letters/digits/underscore): ' dbuser
+    if [[ "$dbuser" =~ ^[A-Za-z0-9_]{3,32}$ && ! "${dbuser,,}" =~ ^(root|mysql|phpmyadmin|information_schema|performance_schema|sys)$ ]]; then break; fi
+    echo "Choose a non-system MySQL username, 3-32 letters/digits/underscore." >&2
+  done
+  while true; do
+    IFS= read -r -s -p 'MySQL password (at least 12 characters): ' dbpass; echo
+    IFS= read -r -s -p 'Confirm MySQL password: ' confirmation; echo
+    if [[ "$dbpass" == "$confirmation" && ${#dbpass} -ge 12 && ${#dbpass} -le 128 && "$dbpass" != *$'\r'* && "$dbpass" != *$'\n'* && "$dbpass" != *$'\t'* ]]; then break; fi
+    echo "Passwords must match and be 12-128 characters (no tabs or line breaks)." >&2
+  done
+  dbpass_sql="${dbpass//\'/\'\'}"
+}
+check_db_username_available() {
+  local count
+  count=$(mysql --batch --skip-column-names -e "SELECT COUNT(*) FROM mysql.user WHERE User='$dbuser'")
+  [[ "$count" == 0 ]] || { echo "That MySQL username already exists. Choose a new username." >&2; exit 1; }
+}
+create_db_account() {
+  mysql --binary-mode --default-character-set=utf8mb4 <<SQL
+SET SESSION sql_mode='NO_BACKSLASH_ESCAPES';
+CREATE USER '${dbuser}'@'localhost' IDENTIFIED BY '${dbpass_sql}';
+SQL
+}
+grant_bot_db() {
+  mysql -e "GRANT ALL PRIVILEGES ON wizwiz.* TO '${dbuser}'@'localhost';"
+}
+
+# Existing installs: create and verify a NEW account, then atomically replace
+# only the two credential assignments. Never drop or replace the database.
+change_db_login() {
+  local config="$target/baseInfo.php" old_user rotation_stage
+  [[ -f "$config" && ! -L "$config" ]] || { echo "Installed bot configuration not found." >&2; exit 1; }
+  mysql -e 'SELECT 1' >/dev/null || { echo "MySQL root socket login failed. No changes made." >&2; exit 1; }
+  old_user=$(php -r 'require $argv[1]; if (($dbName??"")!=="wizwiz" || !isset($dbUserName) || !is_string($dbUserName) || $dbUserName==="") exit(1); echo $dbUserName;' "$config")
+  [[ "$old_user" =~ ^[A-Za-z0-9_]{1,32}$ ]] || { echo "Unexpected existing database account. No changes made." >&2; exit 1; }
+  echo "MIDGARD — change database login (no data will be removed)."
+  echo "Current MySQL account: $old_user"
+  echo "Choose a different username; the old account will remain until you verify the new one."
+  read_db_credentials
+  [[ "$dbuser" != "$old_user" ]] || { echo "Choose a different username. No changes made." >&2; exit 1; }
+  check_db_username_available
+  rotation_stage=$(mktemp -d /var/www/html/.midgard-db-login.XXXXXXXX)
+  # EXIT runs outside this function's local scope; use an explicit cleanup
+  # function with the needed values passed as arguments.
+  rotation_cleanup() {
+    local rc=$? st="$1" should_drop="$2" name="$3"
+    trap - EXIT
+    set +e
+    if [[ "$should_drop" == yes ]]; then
+      mysql -e "DROP USER IF EXISTS '${name}'@'localhost';" || echo "Check the unused new account manually." >&2
+    fi
+    rm -rf -- "$st"
+    exit "$rc"
+  }
+  # The stage path and username contain no secret. Traps are refreshed as
+  # ownership of the new account changes. NEVER drop it after switching config.
+  trap "rotation_cleanup '$rotation_stage' no '$dbuser'" EXIT
+  cp -p -- "$config" "$rotation_stage/baseInfo.php"
+  MIDGARD_DBUSER="$dbuser" MIDGARD_DBPASS="$dbpass" php -r '
+    $file=$argv[1];
+    $source=file_get_contents($file);
+    if ($source===false) exit(1);
+    foreach (["dbUserName"=>getenv("MIDGARD_DBUSER"), "dbPassword"=>getenv("MIDGARD_DBPASS")] as $key=>$value) {
+        $pattern="~^[ \t]*".preg_quote("$".$key,"~")."[ \t]*=[^\r\n]*;[ \t]*$~m";
+        $source=preg_replace_callback($pattern,static fn()=>"$".$key." = ".var_export($value,true).";",$source,-1,$count);
+        if ($source===null || $count!==1) { fwrite(STDERR,"Cannot safely edit the existing configuration.\n"); exit(1); }
+    }
+    if (file_put_contents($file,$source)===false) exit(1);
+  ' "$rotation_stage/baseInfo.php"
+  php -l "$rotation_stage/baseInfo.php" >/dev/null
+  create_db_account
+  trap "rotation_cleanup '$rotation_stage' yes '$dbuser'" EXIT
+  grant_bot_db
+  php -r '
+    require $argv[1];
+    mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+    try {
+      $db=new mysqli("localhost",$dbUserName,$dbPassword,$dbName);
+      $db->query("SELECT 1 FROM users LIMIT 1");
+      $db->query("SELECT 1 FROM pays LIMIT 1");
+      $db->close();
+    } catch (Throwable $e) { fwrite(STDERR,"New database account failed verification; original config preserved.\n"); exit(1); }
+  ' "$rotation_stage/baseInfo.php"
+  # Both accounts now work. Keep the new account even if an atomic rename fails.
+  trap "rotation_cleanup '$rotation_stage' no '$dbuser'" EXIT
+  mv -f -- "$rotation_stage/baseInfo.php" "$config"
+  unset dbpass dbpass_sql
+  if ! apache2ctl configtest || ! systemctl reload apache2; then
+    echo "New login saved; check Apache status and reload it manually." >&2
+    exit 1
+  fi
+  echo "Database login changed successfully. New username: $dbuser"
+  echo "Log in to phpMyAdmin using the password you entered."
+  echo "Previous account $old_user is still active temporarily. Verify bot, phpMyAdmin and checkout, then remove it only if no service uses it."
+}
+if [[ "$mode" == --change-db-login ]]; then
+  change_db_login
+  exit 0
+fi
+[[ ! -e "$target" ]] || { echo "Bot already installed. Use update.sh or --change-db-login."; exit 1; }
 read -r -p 'Bot domain (without https://): ' domain
 read -r -p 'SSL email: ' email
 read -r -s -p 'Telegram bot token: ' token; echo
 read -r -p 'Owner Telegram numeric ID: ' admin
 [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$ && "$email" =~ ^[^[:space:]@]+@[^[:space:]@]+$ && "$token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ && "$admin" =~ ^[1-9][0-9]{0,18}$ ]] || { echo "Invalid input."; exit 1; }
+read_db_credentials
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y apache2 libapache2-mod-php mysql-server php-cli php-mysql php-curl php-gd php-mbstring php-zip git curl openssl certbot python3-certbot-apache cron
 mysql -e 'SELECT 1' >/dev/null
@@ -49,13 +159,10 @@ git clone --depth 1 https://github.com/Kazio1256/kzmbot.git "$stage/repo"
 next="$stage/repo"
 [[ -s "$next/install/schema.sql" ]]
 while IFS= read -r -d '' f; do php -l "$f" >/dev/null; done < <(find "$next" -type f -name '*.php' -print0)
-dbuser="midgard_$(openssl rand -hex 5)"
-dbpass=$(openssl rand -hex 24)
-mysql <<SQL
-CREATE DATABASE wizwiz CHARACTER SET utf8mb4 COLLATE utf8mb4_persian_ci;
-CREATE USER '${dbuser}'@'localhost' IDENTIFIED BY '${dbpass}';
-GRANT ALL PRIVILEGES ON wizwiz.* TO '${dbuser}'@'localhost';
-SQL
+check_db_username_available
+create_db_account
+mysql -e 'CREATE DATABASE wizwiz CHARACTER SET utf8mb4 COLLATE utf8mb4_persian_ci;'
+grant_bot_db
 # Use PHP's literal serializer to create the local private configuration.
 MIDGARD_DBUSER="$dbuser" MIDGARD_DBPASS="$dbpass" MIDGARD_TOKEN="$token" MIDGARD_DOMAIN="$domain" MIDGARD_ADMIN="$admin" php -r '
 $vars=["botToken"=>getenv("MIDGARD_TOKEN"),"dbUserName"=>getenv("MIDGARD_DBUSER"),"dbPassword"=>getenv("MIDGARD_DBPASS"),"dbName"=>"wizwiz","botUrl"=>"https://".getenv("MIDGARD_DOMAIN")."/wizwizxui-timebot/","admin"=>(int)getenv("MIDGARD_ADMIN")];
@@ -99,7 +206,7 @@ $c=curl_init("https://api.telegram.org/bot".getenv("MIDGARD_TOKEN")."/setWebhook
 curl_setopt_array($c,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_POST=>true,CURLOPT_POSTFIELDS=>http_build_query(["url"=>"https://".getenv("MIDGARD_DOMAIN")."/wizwizxui-timebot/bot.php"]),CURLOPT_TIMEOUT=>30]);
 $r=json_decode(curl_exec($c)?: "",true); curl_close($c); if(empty($r["ok"])){fwrite(STDERR,"Webhook setup failed. Check token, DNS and HTTPS.\n");exit(1);}
 '
-unset token dbpass
+unset token dbpass dbpass_sql
 echo "MIDGARD installed. Open /start as the owner and set your Marzban server, payment card and plans."
 echo "phpMyAdmin: https://${domain}/phpmyadmin/"
-echo "Log in using the bot database username/password stored privately in $target/baseInfo.php."
+echo "Log in using the MySQL username and password you chose during setup."
