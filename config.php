@@ -46,6 +46,7 @@ function kzmButtonStyle($button, $buttonValues = []){
     // These are table cells and informational buttons, not actions.
     // Do not color a price or a service name as if it were a purchase.
     if ($callback === 'wizwizch') return null;
+    if (preg_match('/^changAccountConnectionLink[0-9]+$/D', $callback)) return 'danger';
     if ($callback === 'dontsendanymore') {
         if (strpos($label, '❌') !== false ||
             kzmButtonHasLabel($label, ['decline', 'declined', 'cancel'], $buttonValues)) return 'danger';
@@ -1498,7 +1499,6 @@ function getOrderDetailKeys($from_id,$id,$offset=0){
         $r=[];if(($botState['renewConfigLinkState']??'off')==='on')$r[]=['text'=>$buttonValues['renew_connection_link'],'callback_data'=>"changAccountConnectionLink$id"];if(($botState['updateConfigLinkState']??'off')==='on')$r[]=['text'=>$buttonValues['update_config_connection'],'callback_data'=>"updateConfigConnectionLink$id"];if($r)$rows[]=$r;
         $r=[];if(($botState['qrConfigState']??'off')==='on')$r[]=['text'=>$buttonValues['qr_config'],'callback_data'=>"showQrConfig$id"];if(($botState['qrSubState']??'off')==='on')$r[]=['text'=>$buttonValues['qr_sub'],'callback_data'=>"showQrSub$id"];if($r)$rows[]=$r;
     }
-    $rows[]=[['text'=>'🔄 به‌روزرسانی اطلاعات','callback_data'=>"refreshOrderDetails$id"]];
     $rows[]=[['text'=>$buttonValues['delete_config'],'callback_data'=>"deleteMyConfig$id"]];
     $rows[]=[['text'=>$buttonValues['back_button'],'callback_data'=>"closeOrderDetails$id"]];
     return ['keyboard'=>json_encode(['inline_keyboard'=>$rows]),'msg'=>$msg];
