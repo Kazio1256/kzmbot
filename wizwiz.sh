@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MIDGARD fresh installation on Ubuntu 22.04 / MySQL 8.
+# MIDGARD fresh installation on Ubuntu 22.04 / 24.04 with MySQL 8 and phpMyAdmin.
 set -Eeuo pipefail
 umask 077
 [[ $(id -u) == 0 ]] || { echo "Run as root."; exit 1; }
@@ -18,6 +18,30 @@ mysql -e 'SELECT 1' >/dev/null
 if mysql --batch --skip-column-names -e "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME='wizwiz'" | grep -qx wizwiz; then
   echo "Database wizwiz already exists. Stop: use the updater instead."; exit 1
 fi
+# Install the Ubuntu phpMyAdmin package and configure Apache automatically.
+# Basic database management does not need phpMyAdmin's optional config database.
+# Use the existing bot MySQL account to log in; never change the root password.
+echo "Installing phpMyAdmin..."
+debconf-set-selections <<'DEBCONF'
+phpmyadmin phpmyadmin/reconfigure-webserver multiselect apache2
+phpmyadmin phpmyadmin/dbconfig-install boolean false
+DEBCONF
+DEBIAN_FRONTEND=noninteractive apt-get install -y phpmyadmin
+# The Debian/Ubuntu package normally creates this Apache config link.
+# Install it explicitly if the package did not create it.
+if [[ ! -e /etc/apache2/conf-available/phpmyadmin.conf ]]; then
+  [[ -r /etc/phpmyadmin/apache.conf ]] || { echo "phpMyAdmin Apache configuration missing." >&2; exit 1; }
+  ln -s -- /etc/phpmyadmin/apache.conf /etc/apache2/conf-available/phpmyadmin.conf
+fi
+# Permit login only over HTTPS, including requests using another host or the
+# server IP. Limit this requirement to the phpMyAdmin application directory.
+a2enmod ssl
+cat > /etc/apache2/conf-available/midgard-phpmyadmin-https.conf <<'PMA_CONF'
+<Directory /usr/share/phpmyadmin>
+    SSLRequireSSL
+</Directory>
+PMA_CONF
+a2enconf phpmyadmin midgard-phpmyadmin-https
 mkdir -p /var/www/html
 stage=$(mktemp -d /var/www/.midgard-install.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
@@ -77,3 +101,5 @@ $r=json_decode(curl_exec($c)?: "",true); curl_close($c); if(empty($r["ok"])){fwr
 '
 unset token dbpass
 echo "MIDGARD installed. Open /start as the owner and set your Marzban server, payment card and plans."
+echo "phpMyAdmin: https://${domain}/phpmyadmin/"
+echo "Log in using the bot database username/password stored privately in $target/baseInfo.php."
