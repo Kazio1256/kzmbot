@@ -6,7 +6,7 @@
  * origins are rejected. Do not use this mode behind a local reverse proxy.
  * --dry-run reads live status and reports decisions, without sending messages,
  * modifying orders, advancing the cursor, or changing the confirmation history.
- * The only automatic schema addition is kzm_warn_state (confirmation/outbox).
+ * This scanner writes the existing warning state and opt-in automatic-service queue; payments run in rewardReport.php.
  */
 // Compatibility with the existing installer: a direct server-to-itself HTTPS
 // curl request may run the worker without changing the existing crontab.
@@ -61,6 +61,8 @@ define('KW_LEGACY_SPAN', 1800);
 define('KW_BATCH', 100);
 define('KW_TIME_BUDGET', 50);
 define('KW_GIB', 1073741824);
+define('KZM_WARN_AUTO_INCLUDED',true);
+require_once __DIR__.'/auto_service_common.php';
 
 function kwLog($message) {
     $line='['.date('Y-m-d H:i:s').'] KZM warn: '.$message;
@@ -633,6 +635,21 @@ function kwProcess($id) {
             $o=kwLocalOrder($id);
             if (!$o || kwIdentity($o,$server)!==$identity) return;
         }
+        // Reuse the live warning snapshot; the financial cron independently
+        // rechecks the service under this same lock before any wallet debit.
+        if (!$kwDry && !empty($GLOBALS['kwAutoServiceOrders'][(int)$id])) {
+            try {
+                $aid=kzmAsIdentity($o,$server);
+                $due=kzmAsDue($p,$now);
+                if ($due!==null && ((int)$o['amount']>0 || !empty($o['agent_bought']))) {
+                    kwWrite('UPDATE kzm_auto_service SET due_at=IF(due_at=0,?,due_at) WHERE order_id=? AND identity_hash=? AND enabled=1',
+                        'iis',$now,(int)$id,$aid);
+                } else {
+                    kwWrite('UPDATE kzm_auto_service SET due_at=0 WHERE order_id=? AND identity_hash=? AND enabled=1 AND due_at<>0',
+                        'is',(int)$id,$aid);
+                }
+            } catch (Throwable $e) { kwLog('Auto service queue deferred for order '.$id); }
+        }
         $reason=kwInactiveReason($p,$now,(int)($o['expire_date']??0));
         if ($reason===null) {
             kwClearInactive($state);
@@ -747,6 +764,11 @@ function kwMain() {
         $setting=kwRow("SELECT value FROM setting WHERE type='BOT_STATES' LIMIT 1");
         $kwBotState=json_decode((string)($setting['value']??''),true);
         if (!is_array($kwBotState)) $kwBotState=[];
+        $GLOBALS['kwAutoServiceOrders']=[];
+        if (!$kwDry && kwRow("SELECT 1 AS present FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='kzm_auto_service' AND ENGINE='InnoDB'")) {
+            foreach(kwRows('SELECT order_id FROM kzm_auto_service WHERE enabled=1') as $a)
+                $GLOBALS['kwAutoServiceOrders'][(int)$a['order_id']]=true;
+        }
         $start=microtime(true);
         if (!$kwDry) {
             foreach (kwRows('SELECT order_id,identity_hash,state_json,deleted_at FROM kzm_warn_state WHERE notify_pending=1 AND deleted_at>0 ORDER BY updated_at ASC LIMIT 5') as $pending) {
@@ -757,6 +779,29 @@ function kwMain() {
                 } catch (Throwable $e) { kwLog('Notification retry deferred for '.$pending['order_id']); }
             }
         }
+        // Prioritize opted-in services inside the existing batch/time limit.
+        // Round-robin priority cursor avoids starving either group; no double
+        // panel reads for orders also encountered in the ordinary scan.
+        $priorityDone=[];
+        if (!$kwDry && $GLOBALS['kwAutoServiceOrders'] && microtime(true)-$start<15) {
+            $autoLast=max(0,(int)($cursor['auto_last']??0));
+            $priority=kwRows('SELECT a.order_id AS id FROM kzm_auto_service a JOIN orders_list o ON o.id=a.order_id
+                WHERE a.enabled=1 AND o.status=1 AND a.order_id>? ORDER BY a.order_id LIMIT 25','i',$autoLast);
+            if(!$priority && $autoLast>0){
+                $cursor['auto_last']=0;
+                $priority=kwRows('SELECT a.order_id AS id FROM kzm_auto_service a JOIN orders_list o ON o.id=a.order_id
+                    WHERE a.enabled=1 AND o.status=1 ORDER BY a.order_id LIMIT 25');
+            }
+            foreach($priority as $row){
+                if(microtime(true)-$start>=15)break;
+                $id=(string)$row['id'];
+                try { kwProcess($id); }
+                catch(Throwable $e){kwLog('Priority order '.$id.' safely deferred');}
+                $priorityDone[$id]=true;
+                $cursor['auto_last']=(int)$id;
+                kwSaveState(0,$cursorIdentity,$cursor);
+            }
+        }
         $last=(string)($cursor['last']??'0');
         if (!preg_match('/^[0-9]+$/D',$last)) $last='0';
         $batch=kwRows('SELECT id FROM orders_list WHERE status=1 AND id>? ORDER BY id ASC LIMIT ?','si',$last,KW_BATCH);
@@ -764,10 +809,14 @@ function kwMain() {
             if (!$kwDry) { $cursor['last']='0'; kwSaveState(0,$cursorIdentity,$cursor); }
             $batch=kwRows('SELECT id FROM orders_list WHERE status=1 AND id>0 ORDER BY id ASC LIMIT ?','i',KW_BATCH);
         }
-        $processed=0;
+        $processed=count($priorityDone);
         foreach ($batch as $row) {
-            if ($processed>0 && microtime(true)-$start>KW_TIME_BUDGET) break;
+            if ($processed>=KW_BATCH || ($processed>0 && microtime(true)-$start>KW_TIME_BUDGET)) break;
             $id=(string)$row['id'];
+            if(isset($priorityDone[$id])){
+                if(!$kwDry){$cursor['last']=$id;kwSaveState(0,$cursorIdentity,$cursor);}
+                continue;
+            }
             try { kwProcess($id); }
             catch (Throwable $e) { kwLog('Order '.$id.' safely deferred: '.get_class($e).' / '.$e->getCode()); }
             // Advance by immutable primary key, not OFFSET over a mutable result.
