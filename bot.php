@@ -3,6 +3,7 @@ define('KZM_WEBHOOK_ENTRY',true);
 include_once __DIR__.'/config.php';
 require_once __DIR__.'/settings/cards.php';
 require_once __DIR__.'/settings/payment_recovery.php';
+require_once __DIR__.'/settings/auto_service.php';
 if (is_file(__DIR__.'/appleidbot.php')) require_once __DIR__.'/appleidbot.php';
 if (is_file(__DIR__.'/digitalstore.php')) require_once __DIR__.'/digitalstore.php';
 // === KZM REWARDS MODULE BEGIN ===
@@ -923,7 +924,7 @@ SQL
 
 // === KZM REWARDS MODULE END ===
 if (!defined('KZM_AUTO_CRON')) { check(); kzmRAutoMigrate(); }
-if (preg_match('/^kzmWarn(?:Renew|Volume|Day|Details)[1-9][0-9]{0,18}$/D',(string)$data)) $text='';
+if (preg_match('/^(?:kzmWarn(?:Renew|Volume|Day|Details)[1-9][0-9]{0,18}|as:(?:menu|on|off):[1-9][0-9]{0,9})$/D',(string)$data)) $text='';
 
 function receiptSupportId() {
     global $botState,$admin;
@@ -1363,6 +1364,7 @@ function kzmPanelCall($server,$remark,$call) {
         if($ok!==1) kzmStop('عملیات دیگری روی این سرویس در حال اجراست. کمی صبر کنید.');
         $GLOBALS['kzmHeldLocks'][$lock]=true;
     }
+    kzmAsBlockManualMutation((int)$server,(string)$remark);
     // Persist the target BEFORE calling a remote API. An uncertain result is never retried automatically.
     $detail='server='.(int)$server.'; remark='.(string)$remark;
     $s=kzmSql("UPDATE kzm_payment_log SET stage='remote_started',detail=CONCAT_WS(CHAR(10),detail,?) WHERE pay_id=?",'si',$detail,$p['id']); $s->close();
@@ -2296,7 +2298,7 @@ function kzmApproveVolume($match) {
     }
 }
 
-if (defined('KZM_AUTO_CRON')) { if(function_exists('kzmDigitalCron')) kzmDigitalCron(); kzmAutoRun(); kzmReferralDrain(microtime(true)+8); return; }
+if (defined('KZM_AUTO_CRON')) { if(function_exists('kzmDigitalCron')) kzmDigitalCron(); kzmAutoRun(); kzmAsRun(); kzmReferralDrain(microtime(true)+8); return; }
 
 if (kzmIsManager() && $data === 'receiptSupportSettings') {
     editText($message_id,'آیدی پشتیبان فعلی: '.receiptSupportId(),json_encode(['inline_keyboard'=>[[['text'=>'تغییر پشتیبان','callback_data'=>'receiptSupportEdit']],[['text'=>'بازگشت','callback_data'=>'managePanel']]]])); exit;
@@ -2355,6 +2357,7 @@ if(kzmIsManager() && (string)$chat_id===(string)$from_id && preg_match('/^\/payr
         if($action==='done' && $row['method']==='receipt'){ $connection->rollback();kzmStop('رسید باید ابتدا از مسیر بررسی رسید پردازش شود؛ done مجاز نیست.'); }
         if($action==='refund' && $row['method']!=='wallet'){ $connection->rollback();kzmStop('برگشت پرداخت غیرکیف‌پول باید خارج از ربات انجام شود.');}
         if($action==='retry' && $row['method']==='wallet'){ $connection->rollback();kzmStop('برای کیف پول ابتدا پس از بررسی عدم تحویل، refund بزنید؛ سپس سفارش جدید.'); }
+        kzmAsManualResolve($id,$action,$row);
         $state=$action==='done'?($row['method']==='wallet'?'paid_with_wallet':'approved'):($action==='retry'?$row['previous_state']:'declined');
         if($action==='refund' && (int)$row['amount']>0){
             $s=kzmSql('UPDATE users SET wallet=wallet+? WHERE userid=?','is',(int)$row['amount'],(string)$row['user_id']);
@@ -2537,7 +2540,7 @@ function kzmSvcRenewMenu($order,$adminMode=false,$category=null,$page=0) {
     $plans=kzmSvcPlans($order);
     $keys=[];$cats=[];
     foreach($plans as $p) $cats[(int)$p['catid']]=$p['category_title']??'سایر پلن‌ها';
-    $back=$adminMode?'userOrderDetails'.$oid.'_0':'orderDetails'.$oid;
+    $back=$adminMode?'userOrderDetails'.$oid.'_0':'refreshOrderDetails'.$oid;
     if($category===null) {
         foreach($cats as $id=>$name)$keys[]=kzmSvcKey($name,$prefix.'Cat'.$oid.'_'.$id.'_0','success');
         $keys[]=kzmSvcKey('بازگشت',$back,'danger');
@@ -2950,6 +2953,7 @@ kzmCardsDispatch();
 if (function_exists('kzmAppleDispatch')) kzmAppleDispatch();
 if (function_exists('kzmDigitalDispatch')) kzmDigitalDispatch();
 
+kzmAsDispatch();
 kzmSvcDispatch();
 $kzmNameAccepted=kzmNameDispatch();
 
@@ -7012,11 +7016,15 @@ if(($userInfo['step'] == "searchAgentConfig" || $userInfo['step'] == "searchMyCo
         setUser();
     }
 }
-if(preg_match('/^orderDetails(\d+)(_|)(?<offset>\d+|)/', $data, $match) && ($botState['sellState']=="on" || (kzmIsManager()))){
-    $keys = getOrderDetailKeys($from_id, $match[1], !empty($match['offset'])?$match['offset']:0);
-    if($keys == null){
-        alert($mainValues['no_order_found']);exit;
-    }else editText($message_id, $keys['msg'], $keys['keyboard'], "HTML");
+if(preg_match('/^(orderDetails|refreshOrderDetails)(\d+)(?:_(\d+))?$/D', (string)$data, $match) && ($botState['sellState']=="on" || kzmIsManager())){
+    $keys=getOrderDetailKeys($from_id,$match[2],(int)($match[3]??0));
+    if($keys===null){alert($mainValues['no_order_found']);exit;}
+    if($match[1]==='orderDetails' && !isset($match[3])) sendMessage($keys['msg'],$keys['keyboard'],'HTML');
+    else editText($message_id,$keys['msg'],$keys['keyboard'],'HTML');
+    alert('اطلاعات سرویس');exit;
+}
+if(preg_match('/^closeOrderDetails\d+$/D',(string)$data)){
+    delMessage();alert('');exit;
 }
 if(preg_match('/updateConfigConnectionLink(\d+)/', $data,$match)){
     alert($mainValues['please_wait_message']);
@@ -7081,6 +7089,7 @@ if(preg_match('/changAccountConnectionLink(\d+)/', $data,$match)){
     $order = $stmt->get_result()->fetch_assoc();
     $stmt->close();
     if(!$order || (string)$order['userid']!==(string)$from_id)kzmStop('این سرویس متعلق به شما نیست.');
+    kzmAsLockManualOrder($order);
 
     if(!$order){
         sendMessage("❌ سفارش پیدا نشد");
@@ -7532,6 +7541,7 @@ elseif(preg_match('/^yesDeleteConfig(\d+)/',$data,$match)){
     $order = $stmt->get_result()->fetch_assoc();
     $stmt->close();
     if(!$order || (string)$order['userid']!==(string)$from_id)kzmStop('این سرویس متعلق به شما نیست.');
+    kzmAsLockManualOrder($order);
     $inbound_id = $order['inbound_id'];
     $server_id = $order['server_id'];
     $remark = $order['remark'];
@@ -7622,6 +7632,8 @@ elseif(preg_match('/^yesDeleteUserConfig(\d+)/',$data,$match) && (kzmIsManager()
     $stmt->execute();
     $order = $stmt->get_result()->fetch_assoc();
     $stmt->close();
+    if(!$order)kzmStop('سرویس یافت نشد.');
+    kzmAsLockManualOrder($order);
     $userId = $order['userid'];
     $inbound_id = $order['inbound_id'];
     $server_id = $order['server_id'];

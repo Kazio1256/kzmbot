@@ -41,11 +41,13 @@ function kzmButtonStyle($button, $buttonValues = []){
     $url = (string)($button['url'] ?? '');
 
     if (preg_match('/^(?:admSvc|rnSvc)/D',$callback) && in_array($button['style']??null,['success','danger','primary'],true)) return $button['style'];
+    if (str_starts_with($callback,'as:') && in_array($button['style']??null,['success','danger','primary'],true)) return $button['style'];
     // New card-management buttons may opt into the existing color palette.
     if(str_starts_with($callback,'mc:a:') && in_array($button['style']??null,['success','danger','primary'],true)) return $button['style'];
     // These are table cells and informational buttons, not actions.
     // Do not color a price or a service name as if it were a purchase.
     if ($callback === 'wizwizch') return null;
+    if (preg_match('/^changAccountConnectionLink[0-9]+$/D', $callback)) return 'danger';
     if ($callback === 'dontsendanymore') {
         if (strpos($label, '❌') !== false ||
             kzmButtonHasLabel($label, ['decline', 'declined', 'cancel'], $buttonValues)) return 'danger';
@@ -1441,28 +1443,49 @@ function getUserOrderDetailKeys($id,$offset=0){
 }
 function getOrderDetailKeys($from_id,$id,$offset=0){
     global $connection,$botState,$buttonValues,$mainValues;
-    $s=$connection->prepare("SELECT o.*,c.panel_url,p.title AS plan_title FROM orders_list o JOIN server_config c ON c.id=o.server_id AND c.type='marzban' LEFT JOIN server_plans p ON p.id=o.fileid WHERE o.userid=? AND o.id=?");
+    $s=$connection->prepare("SELECT o.*,c.panel_url,p.title AS plan_title, si.title AS service_title FROM orders_list o JOIN server_config c ON c.id=o.server_id AND c.type='marzban' LEFT JOIN server_plans p ON p.id=o.fileid LEFT JOIN server_info si ON si.id=o.server_id WHERE o.userid=? AND o.id=?");
     $s->bind_param('si',$from_id,$id);$s->execute();$o=$s->get_result()->fetch_assoc();$s->close();if(!$o)return null;
     $sid=(int)$o['server_id'];$remark=(string)$o['remark'];$agent=(int)$o['agent_bought']===1;$paid=(int)$o['amount']>0||$agent;
     $info=getMarzbanUser($sid,$remark);$found=is_object($info)&&($info->username??null)===$remark;
     $escape=static fn($v)=>htmlspecialchars((string)$v,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8');
-    $status=$found?(['active'=>'🟢 فعال','disabled'=>'🔴 غیرفعال','expired'=>'🔴 منقضی','limited'=>'🔴 حجم تمام شده','on_hold'=>'⏸ در انتظار شروع'][$info->status??'']??(string)($info->status??'نامشخص')):'⚠️ وضعیت زنده نامشخص';
-    $exp=$found?(int)($info->expire??0):(int)$o['expire_date'];$limit=$found?(int)($info->data_limit??0):0;$used=$found?(int)($info->used_traffic??0):0;
-    $left=$found?($limit===0?'نامحدود':round(max(0,$limit-$used)/1073741824,2).' GB'):'نامشخص';
+    $now=time();
+    $state=$found?(string)($info->status??''):'';
+    $exp=$found?(int)($info->expire??0):0;
+    $limit=$found&&isset($info->data_limit)?max(0,(int)$info->data_limit):0;
+    $used=$found&&isset($info->used_traffic)?max(0,(int)$info->used_traffic):null;
+    $trafficKnown=$found&&property_exists($info,'data_limit')&&$used!==null;
+    $leftBytes=max(0,$limit-($used??0));
+    $remaining=max(0,$exp-$now);
+    $status=$found?(['active'=>'🟢 فعال','disabled'=>'🔴 غیرفعال','expired'=>'🔴 منقضی‌شده','limited'=>'🔴 اتمام حجم','on_hold'=>'⏸ در انتظار شروع'][$state]??'⚠️ نامشخص'):'⚠️ وضعیت زنده نامشخص';
+    if($state==='active'){
+        if($exp>0&&$remaining===0)$status='🔴 منقضی‌شده';
+        elseif($trafficKnown&&$limit>0&&$leftBytes===0)$status='🔴 اتمام حجم';
+        elseif(($exp>0&&$remaining<=86400)||($trafficKnown&&$limit>0&&$leftBytes<=1073741824))$status='🟠 در آستانه اتمام';
+    }
+    $fa=static fn($v)=>strtr((string)$v,['0'=>'۰','1'=>'۱','2'=>'۲','3'=>'۳','4'=>'۴','5'=>'۵','6'=>'۶','7'=>'۷','8'=>'۸','9'=>'۹']);
+    $gb=static fn($v)=>$fa(round($v/1073741824,2)).' گیگابایت';
+    $duration=static function($seconds)use($fa){if($seconds>=86400)return $fa(intdiv($seconds,86400)).' روز';if($seconds>=3600)return $fa(intdiv($seconds,3600)).' ساعت';if($seconds>=60)return $fa(intdiv($seconds,60)).' دقیقه';return $seconds>0?'کمتر از یک دقیقه':'۰ دقیقه';};
+    $timeLeft='نامشخص';
+    if($found&&$state==='on_hold')$timeLeft=isset($info->on_hold_expire_duration)&&$info->on_hold_expire_duration>0?$duration((int)$info->on_hold_expire_duration).' (پس از شروع)':'در انتظار شروع';
+    elseif($found&&property_exists($info,'expire'))$timeLeft=$exp>0?($remaining>0?$duration($remaining):'به پایان رسیده'):'نامحدود';
+    $last='نامشخص';
+    if($found&&property_exists($info,'online_at')){
+        if(empty($info->online_at))$last='هنوز ثبت نشده';
+        else {$raw=$info->online_at;$stamp=is_numeric($raw)?(int)$raw:false;if(!is_numeric($raw)){try{$stamp=(new DateTimeImmutable((string)$raw,new DateTimeZone('UTC')))->getTimestamp();}catch(Throwable $e){$stamp=false;}}if($stamp!==false&&$stamp>0)$last=$duration(max(1,$now-$stamp)).' پیش';}
+    }
+    $total=$trafficKnown?($limit>0?$gb($limit):'نامحدود'):'نامشخص';
+    $usedText=$used!==null?$gb($used):'نامشخص';
+    $left=$trafficKnown?($limit>0?$gb($leftBytes):'نامحدود'):'نامشخص';
+    $progress='نامشخص';
+    if($trafficKnown){if($limit>0){$pct=min(100,max(0,(int)round($used/$limit*100)));$blocks=(int)floor($pct/10);$progress=str_repeat('█',$blocks).str_repeat('░',10-$blocks).' '.$fa($pct).'٪';}else $progress='حجم نامحدود';}
     $links=$found&&is_array($info->links??null)?$info->links:json_decode((string)$o['link'],true);
     $links=is_array($links)?array_values(array_filter($links,'is_string')):[];
     $offset=max(0,min((int)$offset,max(0,count($links)-1)));
-    $rows=[
-      [['text'=>$o['plan_title']??'پلن قدیمی','callback_data'=>'wizwizch'],['text'=>$buttonValues['plan_name'],'callback_data'=>'wizwizch']],
-      [['text'=>jdate('Y-m-d H:i',(int)$o['date']),'callback_data'=>'wizwizch'],['text'=>$buttonValues['buy_date'],'callback_data'=>'wizwizch']],
-      [['text'=>$exp>0?jdate('Y-m-d H:i',$exp):'نامحدود','callback_data'=>'wizwizch'],['text'=>$buttonValues['expire_date'],'callback_data'=>'wizwizch']],
-      [['text'=>$left,'callback_data'=>'wizwizch'],['text'=>$buttonValues['volume_left'],'callback_data'=>'wizwizch']]
-    ];
+    $rows=[];
     $sub=$found?(string)($info->subscription_url??''):'';
     if($sub===''&&!empty($o['token']))$sub='/sub/'.$o['token'];
     if(str_starts_with($sub,'/'))$sub=rtrim($o['panel_url'],'/').$sub;
-    $msg="وضعیت: ".$escape($status)."
-نام: <code>".$escape($remark)."</code>";
+    $msg="💎 <b>اطلاعات اشتراک شما</b>\n\n━━━━━━━━━━━━━━\n\n👤 نام اشتراک: <code>".$escape($remark)."</code>\n\n".$escape($status)."\n\n🌍 سرویس: ".$escape($o['service_title']??$o['plan_title']??'نامشخص')."\n\n📦 حجم کل: ".$escape($total)."\n\n📊 حجم مصرف‌شده: ".$escape($usedText)."\n\n💎 حجم باقی‌مانده: ".$escape($left)."\n\n📈 میزان مصرف اشتراک: <b>".$escape($progress)."</b>\n\n⏳ زمان باقی‌مانده: <b>".$escape($timeLeft)."</b>\n\n🕒 آخرین اتصال: ".$escape($last)."\n\n━━━━━━━━━━━━━━";
     if(($botState['subLinkState']??'off')==='on'&&$sub!=='')$msg.="
 
 🔗 سابسکریپشن:
@@ -1470,15 +1493,16 @@ function getOrderDetailKeys($from_id,$id,$offset=0){
     $shown=0;if(($botState['configLinkState']??'off')==='on')foreach(array_slice($links,$offset,3) as $link){if(strlen($msg)+strlen($escape($link))>3500)break;$msg.="
 
 <code>".$escape($link)."</code>";$shown++;}
-    $nav=[];if($offset>0)$nav[]=['text'=>'◀','callback_data'=>"orderDetails{$id}_".max(0,$offset-3)];if($shown>0&&$offset+$shown<count($links))$nav[]=['text'=>'▶','callback_data'=>"orderDetails{$id}_".($offset+$shown)];if($nav)$rows[]=$nav;
+    $nav=[];if($offset>0)$nav[]=['text'=>'◀','callback_data'=>"refreshOrderDetails{$id}_".max(0,$offset-3)];if($shown>0&&$offset+$shown<count($links))$nav[]=['text'=>'▶','callback_data'=>"refreshOrderDetails{$id}_".($offset+$shown)];if($nav)$rows[]=$nav;
+    if($paid && (int)$o['status']===1)$rows[]=[['text'=>'🤖 فعال‌سازی تمدید و افزایش حجم خودکار ⚡️','callback_data'=>'as:menu:'.$id,'style'=>'success']];
     if($found){
         if($paid&&($botState['renewAccountState']??'off')==='on')$rows[]=[['text'=>$buttonValues['renew_config'],'callback_data'=>"renewAccount$id"]];
         $r=[];if($paid&&($botState['increaseVolumeState']??'off')==='on')$r[]=['text'=>$buttonValues['increase_config_volume'],'callback_data'=>"increaseAVolume$id"];if($paid&&($botState['increaseTimeState']??'off')==='on')$r[]=['text'=>$buttonValues['increase_config_days'],'callback_data'=>"increaseADay$id"];if($r)$rows[]=$r;
-        $r=[];if(($botState['renewConfigLinkState']??'off')==='on')$r[]=['text'=>$buttonValues['renew_connection_link'],'callback_data'=>"changAccountConnectionLink$id"];if(($botState['updateConfigLinkState']??'off')==='on')$r[]=['text'=>$buttonValues['update_config_connection'],'callback_data'=>"updateConfigConnectionLink$id"];if($r)$rows[]=$r;
+        $r=[];if(($botState['renewConfigLinkState']??'off')==='on')$r[]=['text'=>'🔗 قطع لینک قبلی و دریافت لینک جدید','callback_data'=>"changAccountConnectionLink$id"];if(($botState['updateConfigLinkState']??'off')==='on')$r[]=['text'=>$buttonValues['update_config_connection'],'callback_data'=>"updateConfigConnectionLink$id"];if($r)$rows[]=$r;
         $r=[];if(($botState['qrConfigState']??'off')==='on')$r[]=['text'=>$buttonValues['qr_config'],'callback_data'=>"showQrConfig$id"];if(($botState['qrSubState']??'off')==='on')$r[]=['text'=>$buttonValues['qr_sub'],'callback_data'=>"showQrSub$id"];if($r)$rows[]=$r;
     }
     $rows[]=[['text'=>$buttonValues['delete_config'],'callback_data'=>"deleteMyConfig$id"]];
-    $rows[]=[['text'=>$buttonValues['back_button'],'callback_data'=>$agent?'agentConfigsList':'mySubscriptions']];
+    $rows[]=[['text'=>$buttonValues['back_button'],'callback_data'=>"closeOrderDetails$id"]];
     return ['keyboard'=>json_encode(['inline_keyboard'=>$rows]),'msg'=>$msg];
 }
 function RandomString($count = 9, $type = "all") {
@@ -1640,6 +1664,7 @@ function kzmMarzbanResponse($curl,$server,$token,$method='GET',$hasJson=false) {
         $detail=$json->detail??'Panel request failed';
         return (object)['detail'=>$detail,'success'=>false,'reason'=>$error?'curl_error':'http_error','http_code'=>$status,'curl_errno'=>$error];
     }
+    if($method==='DELETE') return (object)['success'=>true,'http_code'=>$status];
     $json=json_decode($raw);
     return is_object($json)||is_array($json)?$json:(object)['detail'=>'Invalid panel response','success'=>false,'reason'=>'invalid_response','http_code'=>$status,'curl_errno'=>0];
 }
@@ -2074,7 +2099,7 @@ function kzmMarzbanMutationFailure($response,$detail,string $reason) {
         'http_code'=>(int)($response->http_code??0),'curl_errno'=>(int)($response->curl_errno??0)];
 }
 
-function editMarzbanConfig($server_id, $info, $token = null){
+function editMarzbanConfig($server_id, $info, $token = null, ?array $autoGuard = null){
     global $connection;
 
     // گرفتن اطلاعات سرور
@@ -2106,6 +2131,22 @@ function editMarzbanConfig($server_id, $info, $token = null){
     if(!is_object($configInfo) || isset($configInfo->detail) || !isset($configInfo->username)){
         $detail = $configInfo->detail ?? "User not found";
         return kzmMarzbanMutationFailure($configInfo,$detail,'get_user_failed');
+    }
+
+    // Automatic purchases must not mutate a manually disabled/replaced or
+    // changed account after quoting. Manual callers retain existing behavior.
+    if($autoGuard!==null){
+        $created=is_string($configInfo->created_at??null)?strtotime($configInfo->created_at):false;
+        $freshUsed=filter_var($configInfo->used_traffic??null,FILTER_VALIDATE_INT);
+        $freshPolicy=['kind'=>'found','status'=>$configInfo->status??'','expire'=>(int)($configInfo->expire??0),'limit'=>(int)($configInfo->data_limit??0),'used'=>$freshUsed];
+        $plannedKind=isset($info['days'])?'renew':'volume';
+        if($freshUsed===false || $freshUsed<0 || kzmAsDue($freshPolicy,time())!==$plannedKind ||
+            ($configInfo->username??null)!==$remark || $created!==$autoGuard['created'] ||
+            ($configInfo->status??null)!==$autoGuard['status'] ||
+            (int)($configInfo->expire??0)!==$autoGuard['expire'] ||
+            (int)($configInfo->data_limit??0)!==$autoGuard['limit'] ||
+            !in_array($configInfo->status,['active','limited','expired'],true))
+            return (object)['success'=>false,'reason'=>'auto_snapshot_changed'];
     }
 
     // ✅ اگر کاربر disabled بود، اول active کن
@@ -2199,7 +2240,7 @@ function editMarzbanConfig($server_id, $info, $token = null){
         return kzmMarzbanMutationFailure($response,$detail,'edit_failed');
     }
 
-    return (object) ['success'=>true,'expire'=>isset($response->expire)?(int)$response->expire:null];
+    return (object) ['success'=>true,'expire'=>property_exists($response,'expire')?(int)$response->expire:null,'data_limit'=>property_exists($response,'data_limit')?(int)$response->data_limit:null];
 }
 
 
@@ -2322,12 +2363,13 @@ function deleteMarzban($server_id, $remark, $token = null){
 
     $response = kzmMarzbanResponse($curl,$server_info,$token,'DELETE',false);
 
-    if(isset($response->detail)){
-        $detail = $response->detail;
-        return (object) ['success'=>false, 'msg' => is_object($detail) ? implode("-", (array) $detail) : $detail];
+    if(!empty($response->success)) return (object)['success'=>true];
+    // Confirm absence using an independent authenticated GET; never replay DELETE.
+    $check=getMarzbanUser($server_id,$remark);
+    if(($check->http_code??0)===404 && ($check->curl_errno??-1)===0) {
+        return (object)['success'=>true,'already_absent'=>true];
     }
-
-    return (object) ['success'=>true];
+    return (object)['success'=>false,'msg'=>'Marzban deletion not confirmed','http_code'=>$response->http_code??0];
 }
 
 function changeMarzbanState($server_id, $remark, $token = null){
