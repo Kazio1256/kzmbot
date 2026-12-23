@@ -1640,6 +1640,7 @@ function kzmMarzbanResponse($curl,$server,$token,$method='GET',$hasJson=false) {
         $detail=$json->detail??'Panel request failed';
         return (object)['detail'=>$detail,'success'=>false,'reason'=>$error?'curl_error':'http_error','http_code'=>$status,'curl_errno'=>$error];
     }
+    if($method==='DELETE') return (object)['success'=>true,'http_code'=>$status];
     $json=json_decode($raw);
     return is_object($json)||is_array($json)?$json:(object)['detail'=>'Invalid panel response','success'=>false,'reason'=>'invalid_response','http_code'=>$status,'curl_errno'=>0];
 }
@@ -2322,12 +2323,13 @@ function deleteMarzban($server_id, $remark, $token = null){
 
     $response = kzmMarzbanResponse($curl,$server_info,$token,'DELETE',false);
 
-    if(isset($response->detail)){
-        $detail = $response->detail;
-        return (object) ['success'=>false, 'msg' => is_object($detail) ? implode("-", (array) $detail) : $detail];
+    if(!empty($response->success)) return (object)['success'=>true];
+    // Confirm absence using an independent authenticated GET; never replay DELETE.
+    $check=getMarzbanUser($server_id,$remark);
+    if(($check->http_code??0)===404 && ($check->curl_errno??-1)===0) {
+        return (object)['success'=>true,'already_absent'=>true];
     }
-
-    return (object) ['success'=>true];
+    return (object)['success'=>false,'msg'=>'Marzban deletion not confirmed','http_code'=>$response->http_code??0];
 }
 
 function changeMarzbanState($server_id, $remark, $token = null){
