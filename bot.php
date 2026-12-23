@@ -2537,7 +2537,7 @@ function kzmSvcRenewMenu($order,$adminMode=false,$category=null,$page=0) {
     $plans=kzmSvcPlans($order);
     $keys=[];$cats=[];
     foreach($plans as $p) $cats[(int)$p['catid']]=$p['category_title']??'سایر پلن‌ها';
-    $back=$adminMode?'userOrderDetails'.$oid.'_0':'orderDetails'.$oid;
+    $back=$adminMode?'userOrderDetails'.$oid.'_0':'refreshOrderDetails'.$oid;
     if($category===null) {
         foreach($cats as $id=>$name)$keys[]=kzmSvcKey($name,$prefix.'Cat'.$oid.'_'.$id.'_0','success');
         $keys[]=kzmSvcKey('بازگشت',$back,'danger');
@@ -7012,11 +7012,15 @@ if(($userInfo['step'] == "searchAgentConfig" || $userInfo['step'] == "searchMyCo
         setUser();
     }
 }
-if(preg_match('/^orderDetails(\d+)(_|)(?<offset>\d+|)/', $data, $match) && ($botState['sellState']=="on" || (kzmIsManager()))){
-    $keys = getOrderDetailKeys($from_id, $match[1], !empty($match['offset'])?$match['offset']:0);
-    if($keys == null){
-        alert($mainValues['no_order_found']);exit;
-    }else editText($message_id, $keys['msg'], $keys['keyboard'], "HTML");
+if(preg_match('/^(orderDetails|refreshOrderDetails)(\d+)(?:_(\d+))?$/D', (string)$data, $match) && ($botState['sellState']=="on" || kzmIsManager())){
+    $keys=getOrderDetailKeys($from_id,$match[2],(int)($match[3]??0));
+    if($keys===null){alert($mainValues['no_order_found']);exit;}
+    if($match[1]==='orderDetails' && !isset($match[3])) sendMessage($keys['msg'],$keys['keyboard'],'HTML');
+    else editText($message_id,$keys['msg'],$keys['keyboard'],'HTML');
+    alert('اطلاعات سرویس');exit;
+}
+if(preg_match('/^closeOrderDetails\d+$/D',(string)$data)){
+    delMessage();alert('');exit;
 }
 if(preg_match('/updateConfigConnectionLink(\d+)/', $data,$match)){
     alert($mainValues['please_wait_message']);
