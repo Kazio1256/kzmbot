@@ -1494,7 +1494,7 @@ function getOrderDetailKeys($from_id,$id,$offset=0){
 
 <code>".$escape($link)."</code>";$shown++;}
     $nav=[];if($offset>0)$nav[]=['text'=>'◀','callback_data'=>"refreshOrderDetails{$id}_".max(0,$offset-3)];if($shown>0&&$offset+$shown<count($links))$nav[]=['text'=>'▶','callback_data'=>"refreshOrderDetails{$id}_".($offset+$shown)];if($nav)$rows[]=$nav;
-    if($paid && (int)$o['status']===1)$rows[]=[['text'=>'🤖 فعال‌سازی تمدید و افزایش حجم خودکار ⚡️','callback_data'=>'as:menu:'.$id,'style'=>'primary']];
+    if($paid && (int)$o['status']===1)$rows[]=[['text'=>'🤖 فعال‌سازی تمدید و افزایش حجم خودکار ⚡️','callback_data'=>'as:menu:'.$id,'style'=>'success']];
     if($found){
         if($paid&&($botState['renewAccountState']??'off')==='on')$rows[]=[['text'=>$buttonValues['renew_config'],'callback_data'=>"renewAccount$id"]];
         $r=[];if($paid&&($botState['increaseVolumeState']??'off')==='on')$r[]=['text'=>$buttonValues['increase_config_volume'],'callback_data'=>"increaseAVolume$id"];if($paid&&($botState['increaseTimeState']??'off')==='on')$r[]=['text'=>$buttonValues['increase_config_days'],'callback_data'=>"increaseADay$id"];if($r)$rows[]=$r;
