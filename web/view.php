@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#11182c"><meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="MIDGARD">
 <title>فروشگاه MIDGARD | اتصال هوشمند</title>
-<link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/assets/icon-192.png">
+<link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/assets/apple-touch-icon.png"><link rel="icon" type="image/png" sizes="192x192" href="/assets/icon-192.png">
 <link rel="stylesheet" href="/assets/style.css"><script defer src="/assets/app.js"></script>
 </head>
 <body>
