@@ -125,7 +125,7 @@ try {
     $plans=$sales&&$page==='vpn'?mwRows(mwPlanSql().' ORDER BY p.days,p.volume,p.id LIMIT 200'):[];
     if($u)foreach($plans as &$plan){$plan['net_price']=kzmRPrice($plan['price'],$plan['id'],$plan['server_id']);}unset($plan);
     $digital=$sales&&$page==='digital'&&($botState['digitalStoreEnabled']??'off')==='on'?mwRows('SELECT id,category,title,usd_cents FROM kzm_digital_plans WHERE active=1 ORDER BY category,id LIMIT 200'):[];
-    $orders=$u&&$page==='account'?mwRows('SELECT o.id,o.remark,o.expire_date,p.title,a.enabled FROM orders_list o LEFT JOIN server_plans p ON p.id=o.fileid LEFT JOIN kzm_auto_service a ON a.order_id=o.id WHERE o.userid=? AND o.status=1 ORDER BY o.id DESC LIMIT 100','s',(string)$u['userid']):[];
+    $orders=$u&&$page==='account'?mwRows('SELECT o.id,o.remark,o.expire_date,p.title,a.enabled FROM orders_list o LEFT JOIN server_plans p ON p.id=o.fileid LEFT JOIN kzm_auto_service a ON a.order_id=o.id WHERE o.userid=? AND o.status=1 ORDER BY o.id DESC','s',(string)$u['userid']):[];
     // Only the customer's own payment summaries, no receipt files or hashes.
     $payments=$u&&$page==='account'?mwRows('SELECT type,price,state,request_date FROM pays WHERE user_id=? AND (type IS NULL OR type<>\'APPLE_ID\') ORDER BY id DESC LIMIT 20','s',(string)$u['userid']):[];
     $checkout=null;$cards=[];$webOrders=[];$renewPlans=[];$volumePlans=[];$dayPlans=[];$club=null;
@@ -174,6 +174,6 @@ try {
 }catch(Throwable $ex){error_log('MIDGARD WEB request failed: '.get_class($ex));http_response_code(503);exit('فروشگاه موقتاً در دسترس نیست. لطفاً بعداً دوباره تلاش کنید.');}
 $notice=$_SESSION['flash']??'';unset($_SESSION['flash']);
 $botUrl='https://t.me/'.$cfg['bot'];
-$nav=['home'=>'خانه','vpn'=>'خرید VPN','account'=>'حساب های من','install'=>'نصب وب برنامه','digital'=>'خدمات دیجیتال'];
+$nav=['home'=>'خانه','vpn'=>'خرید VPN','account'=>'اشتراک‌های من','install'=>'نصب وب برنامه','digital'=>'خدمات دیجیتال'];
 require_once dirname(__DIR__).'/qr.php';
 require dirname(__DIR__).'/view.php';

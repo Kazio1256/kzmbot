@@ -28,7 +28,7 @@
 <div class="grid three">
 <a class="tile" href="/?page=vpn"><span class="symbol">VPN</span><h3>اشتراک VPN</h3><p>پلن‌های فعال، تمدید و افزایش حجم</p><span class="link">مشاهده پلن‌ها ←</span></a>
 <a class="tile" href="/?page=digital"><span class="symbol">AI</span><h3>خدمات دیجیتال</h3><p>هوش مصنوعی، موزیک، تلگرام، شماره مجازی و اپل آیدی</p><span class="link">مشاهده خدمات ←</span></a>
-<a class="tile" href="/?page=account"><span class="symbol">◈</span><h3>حساب من</h3><p>موجودی کیف پول و سوابق اشتراک‌ها</p><span class="link">ورود به حساب ←</span></a>
+<a class="tile" href="/?page=account"><span class="symbol">◈</span><h3>اشتراک‌های من</h3><p>موجودی کیف پول و سوابق اشتراک‌ها</p><span class="link">ورود به حساب ←</span></a>
 </div>
 <?php elseif($page==='vpn'):?>
 <div class="section-title"><h1>اشتراک VPN</h1><p><?=$u?'قیمت‌ها با تخفیف فعلی حساب شما محاسبه شده‌اند.':'برای مشاهده قیمت اختصاصی با تخفیف، وارد حساب شوید.'?></p></div>
@@ -101,7 +101,7 @@
 <article class="tile"><h3>باشگاه و معرفی دوستان</h3><p>تخفیف و پورسانت مطابق تنظیمات ربات</p><div class="buttons"><a class="button secondary" href="/?page=club">مشاهده تخفیف</a></div></article></div>
 <div class="section-title"><h2>اشتراک‌های من</h2><p>این فهرست از دیتابیس ربات است؛ وضعیت و مصرف لحظه‌ای در صفحه اشتراک قابل بررسی است.</p></div>
 <?php if(!$orders):?><div class="tile empty">اشتراکی در حساب شما ثبت نشده است. <a href="/?page=vpn">خرید اشتراک</a></div><?php else:?>
-<div class="grid two"><?php foreach($orders as $o):?><article class="tile service"><div class="plan-top"><b><?=e($o['remark'])?></b><span class="pill"><?=!empty($o['enabled'])?'تمدید خودکار روشن':'تمدید خودکار خاموش'?></span></div><p><?=e($o['title']??'اشتراک VPN')?></p><div class="muted">انقضای ثبت‌شده: <?=((int)$o['expire_date']>0?e(gmdate('Y-m-d',(int)$o['expire_date'])):'نامشخص')?></div><a class="button secondary" href="/?page=service&amp;id=<?=e($o['id'])?>">مشاهده وضعیت زنده</a></article><?php endforeach;?></div><?php endif;?>
+<div class="service-search"><label for="service-search">جست‌وجوی نام کانفیگ</label><input id="service-search" type="search" dir="auto" placeholder="نام کانفیگ را وارد کنید…" autocomplete="off"><small id="service-count" aria-live="polite"><?=count($orders)?> اشتراک</small></div><div class="grid two" id="service-list"><?php foreach($orders as $o):?><article class="tile service" data-service-name="<?=e($o['remark'])?>"><div class="plan-top"><b><?=e($o['remark'])?></b><span class="pill"><?=!empty($o['enabled'])?'تمدید خودکار روشن':'تمدید خودکار خاموش'?></span></div><p><?=e($o['title']??'اشتراک VPN')?></p><div class="muted">انقضای ثبت‌شده: <?=((int)$o['expire_date']>0?e(gmdate('Y-m-d',(int)$o['expire_date'])):'نامشخص')?></div><a class="button secondary" href="/?page=service&amp;id=<?=e($o['id'])?>">مشاهده وضعیت زنده</a></article><?php endforeach;?></div><p class="tile empty" id="service-no-results" hidden>اشتراکی با این نام پیدا نشد.</p><?php endif;?>
 <div class="section-title"><h2>فاکتورهای وب</h2></div><div class="grid two"><?php foreach($webOrders as $w):?><article class="tile"><h3><?=e($w['title'])?></h3><p><?=e(money($w['price']))?></p><a class="button secondary" href="/?page=checkout&amp;hash=<?=e($w['hash_id'])?>">مشاهده وضعیت فاکتور</a></article><?php endforeach;?></div>
 <div class="section-title"><h2>آخرین سفارش‌ها</h2></div>
 <div class="tile tablewrap"><?php if(!$payments):?><p>هنوز سفارشی ثبت نشده است.</p><?php else:?>
