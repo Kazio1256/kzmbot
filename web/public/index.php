@@ -81,7 +81,8 @@ try {
             $uid=(string)$u['userid'];
             if(in_array($action,['buy','wallet','renew','volume','day'],true)){
                 $key=is_string($_POST['request_key']??null)?$_POST['request_key']:'';
-                $hash=mwInvoice($uid,$action,$v,$key);
+                $name=is_string($_POST['service_name']??null)?trim($_POST['service_name']):'';
+                $hash=mwInvoice($uid,$action,$v,$key,$name);
                 header('Location: /?page=checkout&hash='.rawurlencode($hash),true,303);exit;
             }
             if($action==='coupon'){
@@ -111,10 +112,11 @@ try {
     }
     if($_SERVER['REQUEST_METHOD']!=='GET'){http_response_code(405);exit;}
     $page=is_string($_GET['page']??null)?$_GET['page']:'home';
-    if(!in_array($page,['home','vpn','digital','account','login','service','checkout','club'],true))$page='home';
+    if(!in_array($page,['home','vpn','digital','account','login','service','checkout','club','install'],true))$page='home';
     if(in_array($page,['account','service','checkout','club'],true)&&!$u)$page='login';
     $sales=($botState['sellState']??'off')==='on'&&($botState['botState']??'on')==='on';
     $plans=$sales&&$page==='vpn'?mwRows(mwPlanSql().' ORDER BY p.days,p.volume,p.id LIMIT 200'):[];
+    if($u)foreach($plans as &$plan){$plan['net_price']=kzmRPrice($plan['price'],$plan['id'],$plan['server_id']);}unset($plan);
     $digital=$sales&&$page==='digital'&&($botState['digitalStoreEnabled']??'off')==='on'?mwRows('SELECT id,category,title,usd_cents FROM kzm_digital_plans WHERE active=1 ORDER BY category,id LIMIT 200'):[];
     $orders=$u&&$page==='account'?mwRows('SELECT o.id,o.remark,o.expire_date,p.title,a.enabled FROM orders_list o LEFT JOIN server_plans p ON p.id=o.fileid LEFT JOIN kzm_auto_service a ON a.order_id=o.id WHERE o.userid=? AND o.status=1 ORDER BY o.id DESC LIMIT 100','s',(string)$u['userid']):[];
     // Only the customer's own payment summaries, no receipt files or hashes.
@@ -157,8 +159,14 @@ try {
             }catch(Throwable $ignored){error_log('MIDGARD web live service lookup failed');}
         }
     }
+    if($liveOrder){
+        foreach($renewPlans as &$r)$r['net_price']=kzmRPrice($r['price'],$r['id'],$liveOrder['server_id']);unset($r);
+        foreach($volumePlans as &$r)$r['net_price']=kzmRPrice($r['price'],$liveOrder['fileid'],$liveOrder['server_id']);unset($r);
+        foreach($dayPlans as &$r)$r['net_price']=kzmRPrice($r['price'],$liveOrder['fileid'],$liveOrder['server_id']);unset($r);
+    }
 }catch(Throwable $ex){error_log('MIDGARD WEB request failed: '.get_class($ex));http_response_code(503);exit('فروشگاه موقتاً در دسترس نیست. لطفاً بعداً دوباره تلاش کنید.');}
 $notice=$_SESSION['flash']??'';unset($_SESSION['flash']);
 $botUrl='https://t.me/'.$cfg['bot'];
-$nav=['home'=>'خانه','vpn'=>'خرید VPN','digital'=>'خدمات دیجیتال','account'=>'حساب من'];
+$nav=['home'=>'خانه','vpn'=>'خرید VPN','account'=>'حساب های من','install'=>'نصب وب برنامه','digital'=>'خدمات دیجیتال'];
+require_once dirname(__DIR__).'/qr.php';
 require dirname(__DIR__).'/view.php';

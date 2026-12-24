@@ -31,12 +31,14 @@
 <a class="tile" href="/?page=account"><span class="symbol">◈</span><h3>حساب من</h3><p>موجودی کیف پول و سوابق اشتراک‌ها</p><span class="link">ورود به حساب ←</span></a>
 </div>
 <?php elseif($page==='vpn'):?>
-<div class="section-title"><h1>اشتراک VPN</h1><p>قیمت پایه از پنل ربات دریافت می‌شود؛ قیمت نهایی و تخفیف در فاکتور سایت محاسبه خواهد شد.</p></div>
+<div class="section-title"><h1>اشتراک VPN</h1><p><?=$u?'قیمت‌ها با تخفیف فعلی حساب شما محاسبه شده‌اند.':'برای مشاهده قیمت اختصاصی با تخفیف، وارد حساب شوید.'?></p></div>
 <?php if(!$plans):?><div class="tile empty">در حال حاضر پلن فعالی برای فروش وجود ندارد.</div><?php else:?>
 <div class="filter"><label for="duration">مدت اشتراک</label><select id="duration"><option value="">همه پلن‌ها</option><?php foreach(array_unique(array_column($plans,'days')) as $d):?><option value="<?=e($d)?>"><?=e($d)?> روز</option><?php endforeach;?></select></div>
 <div class="grid three" id="plans"><?php foreach($plans as $p):?>
-<article class="tile plan" data-days="<?=e($p['days'])?>"><div class="plan-top"><span><?=e($p['server'])?></span><span class="pill"><?=e($p['category'])?></span></div><h3><?=e($p['title'])?></h3><div class="spec"><div><strong><?=e($p['volume'])?></strong><small>گیگابایت</small></div><div><strong><?=e($p['days'])?></strong><small>روز</small></div></div><div class="price"><?=e(money($p['price']))?></div><?php if($u):?><?=actionForm('buy',(string)$p['id'],'دریافت فاکتور خرید')?><?php else:?><a class="button" href="/?page=login">ورود و خرید</a><?php endif;?></article>
+<article class="tile plan" data-days="<?=e($p['days'])?>"><div class="plan-top"><span><?=e($p['server'])?></span><span class="pill"><?=e($p['category'])?></span></div><h3><?=e($p['title'])?></h3><div class="spec"><div><strong><?=e($p['volume'])?></strong><small>گیگابایت</small></div><div><strong><?=e($p['days'])?></strong><small>روز</small></div></div><div class="price"><?=e(money($p['net_price']??$p['price']))?></div><?php if($u):?><form method="post" class="action-form name-form"><?=csrf()?><input type="hidden" name="request_key" value="<?=e(bin2hex(random_bytes(16)))?>"><input type="hidden" name="action" value="buy"><input type="hidden" name="value" value="<?=e($p['id'])?>"><label>نام اشتراک (۳ تا ۲۰ کاراکتر)<input name="service_name" type="text" minlength="3" maxlength="20" dir="ltr" placeholder="kazem0912" autocomplete="off"></label><small>خالی بگذارید تا نام تصادفی ۱۰ رقمی انتخاب شود.</small><button class="button" type="submit">دریافت فاکتور خرید</button></form><?php else:?><a class="button" href="/?page=login">ورود و خرید</a><?php endif;?></article>
 <?php endforeach;?></div><?php endif;?>
+<?php elseif($page==='install'):?>
+<div class="section-title"><h1>نصب وب برنامه</h1><p>فروشگاه MIDGARD را روی صفحه اصلی گوشی خود نصب کنید.</p></div><section class="tile login"><img src="/assets/icon-192.png" width="96" height="96" alt="MIDGARD"><h2>نصب MIDGARD</h2><button class="button" id="install-page" type="button" hidden>نصب وب برنامه</button><h3>آیفون</h3><p>در Safari گزینه Share و سپس Add to Home Screen را انتخاب کنید.</p><h3>اندروید</h3><p>در Chrome از منو گزینه Install app یا Add to Home screen را انتخاب کنید.</p></section>
 <?php elseif($page==='digital'):?>
 <div class="section-title"><h1>خدمات دیجیتال</h1><p>این خدمات هنوز برای پرداخت وب فعال نشده‌اند.</p></div>
 <div class="grid three">
@@ -63,13 +65,13 @@
 <?php if($live['limit']>0):?><label for="usage">مصرف <?=e($pct)?>٪</label><progress id="usage" max="100" value="<?=e($pct)?>"></progress><?php endif;?>
 <p>زمان باقی‌مانده: <?=$live['expire']>0?e(max(0,ceil(($live['expire']-time())/86400))).' روز':'بدون تاریخ انقضای مشخص'?></p>
 <?php else:?><p>اطلاعات زنده فعلاً در دسترس نیست یا درخواست‌ها با فاصله کم ارسال شده‌اند. چند ثانیه بعد دوباره تلاش کنید.</p><?php endif;?>
-<?php if($live&&($botState['subLinkState']??'off')==='on'&&preg_match('~^https://~i',$live['subscription'])):?><label>لینک اشتراک</label><textarea readonly dir="ltr" rows="2"><?=e($live['subscription'])?></textarea><?php endif;?>
-<?php if($live&&($botState['configLinkState']??'off')==='on'):foreach(array_slice($live['links'],0,10) as $ln):if(is_string($ln)&&preg_match('~^(?:vmess|vless|trojan|ss)://~i',$ln)):?><textarea readonly dir="ltr" rows="2"><?=e($ln)?></textarea><?php endif;endforeach;endif;?>
+<?php if($live&&($botState['subLinkState']??'off')==='on'&&preg_match('~^https://~i',$live['subscription'])):?><label>لینک اشتراک</label><textarea readonly dir="ltr" rows="2"><?=e($live['subscription'])?></textarea><?=mwQrImage($live['subscription'])?><?php endif;?>
+<?php if($live&&($botState['configLinkState']??'off')==='on'):foreach(array_slice($live['links'],0,10) as $ln):if(is_string($ln)&&preg_match('~^(?:vmess|vless|trojan|ss)://~i',$ln)):?><textarea readonly dir="ltr" rows="2"><?=e($ln)?></textarea><?=mwQrImage($ln)?><?php endif;endforeach;endif;?>
 <div class="buttons"><?=actionForm('auto_on',(string)$liveOrder['id'],'فعال‌سازی تمدید خودکار','button secondary')?><?=actionForm('auto_off',(string)$liveOrder['id'],'غیرفعال‌سازی تمدید خودکار','button secondary')?></div>
 </article>
 <?php if($renewPlans||$volumePlans||$dayPlans):?><div class="section-title"><h2>تمدید و افزایش</h2></div><div class="grid three">
-<?php foreach($renewPlans as $r):?><article class="tile"><h3><?=e($r['title'])?></h3><p><?=e($r['volume'])?> گیگ | <?=e($r['days'])?> روز</p><p><?=e(money($r['price']))?> قیمت پایه</p><?=actionForm('renew',$liveOrder['id'].'_'.$r['id'],'فاکتور تمدید')?></article><?php endforeach;?>
-<?php foreach(['volume'=>$volumePlans,'day'=>$dayPlans] as $kind=>$rows):foreach($rows as $r):?><article class="tile"><h3><?=e($r['volume'])?> <?=$kind==='volume'?'گیگ حجم':'روز زمان'?></h3><p><?=e(money($r['price']))?></p><?=actionForm($kind,$liveOrder['id'].'_'.$r['id'],'دریافت فاکتور')?></article><?php endforeach;endforeach;?></div><?php endif;?>
+<?php foreach($renewPlans as $r):?><article class="tile"><h3><?=e($r['title'])?></h3><p><?=e($r['volume'])?> گیگ | <?=e($r['days'])?> روز</p><p><?=e(money($r['net_price']))?></p><?=actionForm('renew',$liveOrder['id'].'_'.$r['id'],'فاکتور تمدید')?></article><?php endforeach;?>
+<?php foreach(['volume'=>$volumePlans,'day'=>$dayPlans] as $kind=>$rows):foreach($rows as $r):?><article class="tile"><h3><?=e($r['volume'])?> <?=$kind==='volume'?'گیگ حجم':'روز زمان'?></h3><p><?=e(money($r['net_price']))?></p><?=actionForm($kind,$liveOrder['id'].'_'.$r['id'],'دریافت فاکتور')?></article><?php endforeach;endforeach;?></div><?php endif;?>
 <?php elseif($page==='checkout'&&$checkout):?>
 <div class="section-title"><h1>فاکتور خرید</h1></div><section class="tile login"><h2><?=e($checkout['web_title'])?></h2><p>مبلغ نهایی: <strong><?=e(money($checkout['price']))?></strong></p><p>موجودی: <?=e(money($u['wallet']))?></p>
 <?php if($checkout['state']==='pending'):?>

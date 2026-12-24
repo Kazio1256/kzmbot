@@ -34,7 +34,7 @@ function mwSnapshot(array $p): string {
     }elseif($type!=='INCREASE_WALLET')throw new DomainException('نوع فاکتور معتبر نیست.');
     return hash('sha256',json_encode($x,JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE));
 }
-function mwInvoice(string $uid,string $kind,string $v,string $request): string {
+function mwInvoice(string $uid,string $kind,string $v,string $request,string $name=''): string {
     global $connection,$userInfo,$botState;
     if(!preg_match('/^[a-f0-9]{32}$/D',$request))throw new DomainException('درخواست نامعتبر.');
     kzmRequirePaymentSchema();kzmRRequireSchema();
@@ -50,7 +50,10 @@ function mwInvoice(string $uid,string $kind,string $v,string $request): string {
             $p=mwPlan((int)$v);if(!$p)throw new DomainException('پلن فعال نیست.');
             $type='BUY_SUB';$pid=$rp=(int)$p['id'];$rs=(int)$p['server_id'];$gross=(int)$p['price'];$title=$p['title'];
             $agent=(int)$userInfo['is_agent']===1?1:0;
-            if(($botState['remark']??'')==='manual')$description=kzmNameAllocate('',$uid,$rs,true);
+            if($name===''){$description=kzmNameAllocate('',$uid,$rs,true);}else{
+                $description=kzmNameNormalize($name);
+                if($description===''||kzmNameExists($description,$rs))throw new DomainException('نام معتبر نیست یا قبلاً استفاده شده است؛ نام دیگری انتخاب کنید.');
+            }
         }elseif($kind==='wallet'&&ctype_digit($v)){
             $type='INCREASE_WALLET';$gross=(int)$v;$title='شارژ کیف پول';
             if($gross<5000||$gross>100000000||($botState['cartToCartState']??'off')!=='on')throw new DomainException('مبلغ شارژ یا روش پرداخت معتبر نیست.');

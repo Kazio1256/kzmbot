@@ -2009,7 +2009,9 @@ function kzmApproveBuy($match,$method='card') {
 
     
     
-            if($botState['remark'] == "digits"){
+            if (preg_match('/^mw[a-f0-9]{24}$/D',(string)$payInfo['hash_id']) && $payInfo['type']==='BUY_SUB' && preg_match('/^[A-Za-z0-9_]{3,20}$/D',(string)$payInfo['description'])) {
+                $remark = $payInfo['description'];
+            } elseif($botState['remark'] == "digits"){
                 $rnd = rand(10000,99999);
                 $remark = "{$srv_remark}-{$rnd}";
             }
