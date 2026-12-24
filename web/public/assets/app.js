@@ -1,0 +1,11 @@
+'use strict';
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(()=>{});
+const help=document.getElementById('install-help'), instructions=document.getElementById('instructions');
+help?.addEventListener('click',()=>{instructions.hidden=!instructions.hidden;});
+let promptEvent=null;
+const install=document.getElementById('install');
+window.addEventListener('beforeinstallprompt',event=>{event.preventDefault();promptEvent=event;if(install)install.hidden=false;});
+install?.addEventListener('click',async()=>{if(!promptEvent)return;const p=promptEvent;promptEvent=null;install.hidden=true;await p.prompt();});
+window.addEventListener('appinstalled',()=>{if(install)install.hidden=true;});
+const duration=document.getElementById('duration');
+duration?.addEventListener('change',()=>{for(const p of document.querySelectorAll('.plan'))p.hidden=duration.value!==''&&p.dataset.days!==duration.value;});

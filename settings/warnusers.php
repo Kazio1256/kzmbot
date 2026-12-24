@@ -573,7 +573,7 @@ function kwRoutineNotices(array $p,array $state,int $now,bool $autoEnabled): arr
     $reasons=[];
     if($seconds!==null && $seconds>0 && $seconds<=86400 && empty($state['warn24']))
         $reasons['warn24']=max(1,(int)ceil($seconds/3600)).' ساعت';
-    if($left!==null && $left>0 && $left<=2*KW_GIB && empty($state['warnVolume']))
+    if($left!==null && $left>0 && $left<=3*KW_GIB && empty($state['warnVolume']))
         $reasons['warnVolume']=number_format($left/KW_GIB,2,'.','').' گیگ';
     if($reasons)$notices['combined']=$reasons;
     return $notices;

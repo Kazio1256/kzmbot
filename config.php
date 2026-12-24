@@ -130,7 +130,11 @@ function bot($method, $datas = [], $broadcastTimeoutMs = null){
     $ch = curl_init(); 
     curl_setopt($ch, CURLOPT_URL, $url);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true); 
-    curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($datas));
+    // Upload only server-created CURLFile objects, never a user-provided path.
+    $multipart = false;
+    foreach($datas as $item) if($item instanceof CURLFile) {$multipart=true;break;}
+    if($multipart) $datas=array_filter($datas,static fn($v)=>$v!==null);
+    curl_setopt($ch, CURLOPT_POSTFIELDS, $multipart ? $datas : http_build_query($datas));
     if ($broadcastTimeoutMs !== null) {
         // Only the broadcast worker uses the shorter, deadline-aware timeout.
         $timeoutMs = max(1, min(8000, (int)$broadcastTimeoutMs));
@@ -335,7 +339,7 @@ while($settingRow=$settingsResult->fetch_assoc()){
 $stmt->close();
 
 // Non-webhook consumers load settings and helpers only.
-if (!defined('KZM_WEBHOOK_ENTRY')) return;
+if (!defined('KZM_WEBHOOK_ENTRY') || defined('MIDGARD_WEB_CORE')) return;
 
 // The broadcast cron needs only DB/settings includes and API helpers, not
 // a webhook update, user session, or channel-membership request.

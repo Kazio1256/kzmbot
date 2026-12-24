@@ -18,7 +18,7 @@ flock -n 9 || { echo "Another deployment is running."; exit 1; }
 
 echo "MIDGARD: full bot source update from GitHub (main branch)."
 echo "Existing source files will be replaced; baseInfo.php, database and cron settings are preserved."
-echo "No database migration will be performed. The managed half-hour backup schedule will be installed/updated."
+echo "Existing bot tables will not be migrated. An enabled web module receives only its additive schema. The managed half-hour backup schedule will be installed/updated."
 read -r -p "Continue? [y/N]: " answer
 [[ "$answer" == [yY] ]] || exit 0
 
@@ -71,6 +71,13 @@ git clone --depth 1 --branch main --single-branch "$repo" "$next"
 for f in bot.php config.php settings/warnusers.php install/dbbackup.py install/setup-backup.sh; do
   [[ -s "$next/$f" ]] || { echo "Required source file missing: $f" >&2; exit 1; }
 done
+# An enabled web vhost points at the same project directory. Never replace
+# a working storefront with a revision lacking its runtime files.
+if [[ -f /etc/midgard-web/config.php ]]; then
+  for f in web/shared.php web/checkout.php web/session.php web/migrate.php web/schema.sql web/view.php web/public/index.php web/public/sw.js web/public/manifest.webmanifest; do
+    [[ -s "$next/$f" ]] || { echo "Enabled web module missing from update: $f" >&2; exit 1; }
+  done
+fi
 # Ensure required backup utilities are available; on standard installs they
 # already come with the installed MySQL client and Python.
 if [[ ! -x /usr/bin/python3 || ! -x /usr/bin/mysql || ! -x /usr/bin/mysqldump ]]; then
@@ -87,6 +94,7 @@ while IFS= read -r -d '' f; do
   php -l "$f" >/dev/null
 done < <(find "$next" -type f -name '*.php' -print0)
 apache2ctl configtest
+if [[ -f /etc/midgard-web/config.php ]]; then php "$next/web/migrate.php"; fi
 
 # Read-only safety check using the installed bot credentials, not MySQL root.
 # No password is printed or placed on a command line.

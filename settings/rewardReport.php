@@ -43,6 +43,8 @@ function kzmAutoState(): array {
     return is_array($v)?$v:[];
 }
 function kzmAutoHandler(array $p): ?string {
+    // Web receipts need a real bank check; no timer-based approval.
+    if(preg_match('/^mw[a-f0-9]{24}$/D',(string)($p['hash_id']??''))) return null;
     switch ((string)($p['type']??'')) {
         case 'INCREASE_WALLET': return 'kzmApproveWallet';
         case 'BUY_SUB': return ((int)($p['volume']??0)>0 || (int)($p['day']??0)>0)?'kzmApproveCustom':'kzmApproveBuy';
@@ -362,7 +364,7 @@ function kzmAutoRun(): void {
         $scope=(string)($botState['cartToCartAutoAcceptType']??'2');
         if (!in_array($scope,['0','1','2'],true)) return;
         $candidates=kzmRRows("SELECT p.* FROM pays p
-            WHERE p.state='have_sent' AND p.receipt_sent_at>0 AND p.receipt_sent_at<=?
+            WHERE p.state='have_sent' AND p.hash_id NOT REGEXP '^mw[a-f0-9]{24}$' AND p.receipt_sent_at>0 AND p.receipt_sent_at<=?
             AND p.message_id>0 AND p.chat_id>0
             AND NOT EXISTS (SELECT 1 FROM kzm_auto_receipt_events e WHERE e.pay_id=p.id)
             AND (p.type IN ('INCREASE_WALLET','BUY_SUB','RENEW_ACCOUNT','RENEW_SCONFIG')

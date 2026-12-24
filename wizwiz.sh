@@ -5,8 +5,8 @@ umask 077
 [[ $(id -u) == 0 ]] || { echo "Run as root."; exit 1; }
 target=/var/www/html/wizwizxui-timebot
 mode="${1:-}"
-[[ $# -le 1 && ( -z "$mode" || "$mode" == --change-db-login ) ]] || {
-  echo "Usage: wizwiz.sh [--change-db-login]" >&2; exit 1;
+[[ $# -le 1 && ( -z "$mode" || "$mode" == --change-db-login || "$mode" == --with-web ) ]] || {
+  echo "Usage: wizwiz.sh [--change-db-login|--with-web]" >&2; exit 1;
 }
 exec 9>/run/lock/midgard-deploy.lock
 flock -n 9 || { echo "Another deployment is running."; exit 1; }
@@ -214,3 +214,8 @@ bash "$stage/setup-backup.sh"
 echo "MIDGARD installed. Open /start as the owner and set your Marzban server, payment card and plans."
 echo "phpMyAdmin: https://${domain}/phpmyadmin/"
 echo "Log in using the MySQL username and password you chose during setup."
+
+# Optional storefront, after the bot is fully installed.
+if [[ "$mode" == --with-web ]]; then
+  MIDGARD_FRESH_INSTALL=1 bash "$target/web/install-web.sh" "$email"
+fi
