@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory() as d:
             page.set_viewport_size({'width':1440,'height':900})
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
             print('PASS desktop home layout (1440 px), no horizontal overflow')
-            keys=page.evaluate('''async()=>{const c=await caches.open('midgard-public-v4');return (await c.keys()).map(x=>new URL(x.url).pathname)}''')
+            keys=page.evaluate('''async()=>{const c=await caches.open('midgard-public-v5');return (await c.keys()).map(x=>new URL(x.url).pathname)}''')
             assert '/test.html' not in keys and '/offline.html' in keys and all(x.startswith('/assets/') or x in ['/offline.html','/manifest.webmanifest'] for x in keys)
             print('PASS service worker installed; cache contains public static files only')
             context.set_offline(True)
