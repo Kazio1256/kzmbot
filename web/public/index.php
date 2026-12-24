@@ -103,6 +103,13 @@ try {
                 catch(Throwable $ex){error_log('Web checkout action failed: '.get_class($ex));flash('نتیجه قطعی نیست؛ وضعیت فاکتور را بررسی کنید و دوباره پرداخت نکنید.');}
                 header('Location: /?page=checkout&hash='.rawurlencode($v),true,303);exit;
             }
+            if(in_array($action,['revoke','delete'],true)&&ctype_digit($v)){
+                if(($_POST['confirm']??'')!=='yes')throw new DomainException('تأیید عملیات الزامی است.');
+                try {mwServiceMutation($uid,(int)$v,$action);flash($action==='delete'?'اشتراک حذف شد.':'لینک جدید دریافت شد.');if($action==='delete')redirectTo('account');}
+                catch(DomainException $ex){flash($ex->getMessage());}
+                catch(Throwable $ex){error_log('Web service mutation failed: '.get_class($ex));flash('نتیجه قطعی نیست؛ وضعیت سرویس را بررسی کنید.');}
+                unset($_SESSION['last_live']);header('Location: /?page=service&id='.(int)$v,true,303);exit;
+            }
             if(in_array($action,['auto_on','auto_off'],true)&&ctype_digit($v)){
                 mwAutoToggle($uid,(int)$v,$action==='auto_on');flash('تنظیم تمدید خودکار ذخیره شد.');redirectTo('account');
             }
@@ -150,7 +157,7 @@ try {
             try {
                 $res=getMarzbanUser((int)$liveOrder['server_id'],(string)$liveOrder['remark']);
                 if(is_object($res)&&($res->username??null)===$liveOrder['remark']&&isset($res->status)&&is_numeric($res->used_traffic??null)&&property_exists($res,'data_limit')){
-                    $live=['subscription'=>(string)($res->subscription_url??''),'links'=>is_array($res->links??null)?$res->links:[],'status'=>(string)$res->status,'used'=>max(0,(int)$res->used_traffic),'limit'=>max(0,(int)$res->data_limit),'expire'=>(int)($res->expire??0)];
+                    $live=['subscription'=>(string)($res->subscription_url??''),'links'=>is_array($res->links??null)?$res->links:[],'status'=>(string)$res->status,'used'=>max(0,(int)$res->used_traffic),'limit'=>max(0,(int)$res->data_limit),'expire'=>(int)($res->expire??0),'last_online'=>property_exists($res,'online_at')?mwLastOnline($res->online_at):'نامشخص'];
                 }
                 if($live!==null&&str_starts_with($live['subscription'],'/')){
                     $server=kzmSvcServer(kzmSvcOrder($id,(string)$u['userid']));

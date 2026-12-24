@@ -166,3 +166,43 @@ function mwAutoToggle(string $uid,int $oid,bool $enabled): void {
         kzmAsWrite("INSERT INTO kzm_auto_service(order_id,identity_hash,enabled,due_at) VALUES(?,?,1,UNIX_TIMESTAMP()) ON DUPLICATE KEY UPDATE due_at=IF(enabled=1 AND identity_hash=VALUES(identity_hash) AND due_at>0,due_at,UNIX_TIMESTAMP()),next_try=0,last_notice=0,notice_reason='',identity_hash=VALUES(identity_hash),enabled=1",'is',$oid,$identity);
     }finally{kzmAsRelease($key);}
 }
+
+function mwServiceMutation(string $uid,int $id,string $action): void {
+    global $botState,$connection;
+    if(!in_array($action,['revoke','delete'],true))throw new DomainException('درخواست نامعتبر است.');
+    if($action==='revoke'&&($botState['renewConfigLinkState']??'off')!=='on')throw new DomainException('دریافت لینک جدید غیرفعال است.');
+    $o=kzmSvcOrder($id,$uid);$lock=kzmAsLock($o);
+    if(!kzmAsAcquire($lock))throw new DomainException('عملیات دیگری روی سرویس در حال اجراست.');
+    try {
+        $fresh=kzmSvcOrder($id,$uid);
+        if(kzmAsLock($fresh)!==$lock)throw new DomainException('مشخصات سرویس تغییر کرده است.');
+        $o=$fresh;$sid=(int)$o['server_id'];$remark=(string)$o['remark'];
+        if(kzmSvcServer($o)['type']!=='marzban')throw new DomainException('سرور مرزبان نیست.');
+        kzmAsBlockManualMutation($sid,$remark);
+        if(mwRows("SELECT id FROM pays WHERE user_id=? AND plan_id=? AND type IN ('RENEW_ACCOUNT','INCREASE_VOLUME','INCREASE_DAY') AND state IN ('pending','processing','review_required') LIMIT 1",'si',$uid,$id))throw new DomainException('ابتدا وضعیت فاکتور باز این سرویس را مشخص کنید.');
+        if($action==='revoke'){
+            $before=getMarzbanUser($sid,$remark);$old=kzmMarzbanSubscription($before->subscription_url??'');
+            if(($before->username??null)!==$remark||$old===null)throw new DomainException('لینک فعلی قابل بررسی نیست.');
+            $r=renewMarzbanUUID($sid,$remark);$path=kzmMarzbanSubscription($r->subscription_url??'');
+            if(($r->username??null)!==$remark||$path===null||$path===$old||!is_array($r->links??null))throw new DomainException('تغییر لینک تأیید نشد؛ وضعیت سرویس را بررسی کنید.');
+            mwExec('UPDATE orders_list SET link=?,token=? WHERE id=? AND userid=?','ssis',json_encode($r->links,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR),substr($path,5),$id,$uid);
+        }else{
+            $r=deleteMarzban($sid,$remark);
+            if(empty($r->success))throw new DomainException('حذف سرویس در مرزبان تأیید نشد.');
+            $connection->begin_transaction();
+            try {
+                if(mwExec('DELETE FROM orders_list WHERE id=? AND userid=? AND server_id=? AND remark=?','isis',$id,$uid,$sid,$remark)!==1)throw new RuntimeException('Order deletion conflict');
+                mwExec('UPDATE server_info SET ucount=ucount+1 WHERE id=?','i',$sid);
+                mwExec('UPDATE kzm_auto_service SET enabled=0,due_at=0,next_try=0 WHERE order_id=?','i',$id);
+                $connection->commit();
+            }catch(Throwable $e){$connection->rollback();throw $e;}
+        }
+    }finally{kzmAsRelease($lock);}
+}
+function mwLastOnline($raw): string {
+    if($raw===null||$raw==='')return 'هنوز ثبت نشده';
+    try {$t=is_numeric($raw)?(int)$raw:(new DateTimeImmutable((string)$raw,new DateTimeZone('UTC')))->getTimestamp();
+        if($t<=0)return 'نامشخص';
+        return (new DateTimeImmutable('@'.$t))->setTimezone(new DateTimeZone('Asia/Tehran'))->format('Y/m/d H:i:s').' (به وقت ایران)';
+    }catch(Throwable $e){return 'نامشخص';}
+}

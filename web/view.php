@@ -63,10 +63,15 @@
 <h3><?=e($status[$live['status']]??'نامشخص')?></h3>
 <div class="spec"><div><strong><?=e(round($live['used']/1073741824,2))?></strong><small>مصرف‌شده (گیگ)</small></div><div><strong><?=$live['limit']>0?e(round(max(0,$live['limit']-$live['used'])/1073741824,2)):'نامحدود'?></strong><small>باقی‌مانده (گیگ)</small></div></div>
 <?php if($live['limit']>0):?><label for="usage">مصرف <?=e($pct)?>٪</label><progress id="usage" max="100" value="<?=e($pct)?>"></progress><?php endif;?>
+<p>آخرین اتصال: <?=e($live['last_online'])?></p>
 <p>زمان باقی‌مانده: <?=$live['expire']>0?e(max(0,ceil(($live['expire']-time())/86400))).' روز':'بدون تاریخ انقضای مشخص'?></p>
 <?php else:?><p>اطلاعات زنده فعلاً در دسترس نیست یا درخواست‌ها با فاصله کم ارسال شده‌اند. چند ثانیه بعد دوباره تلاش کنید.</p><?php endif;?>
 <?php if($live&&($botState['subLinkState']??'off')==='on'&&preg_match('~^https://~i',$live['subscription'])):?><label>لینک اشتراک</label><textarea readonly dir="ltr" rows="2"><?=e($live['subscription'])?></textarea><?=mwQrImage($live['subscription'])?><?php endif;?>
 <?php if($live&&($botState['configLinkState']??'off')==='on'):foreach(array_slice($live['links'],0,10) as $ln):if(is_string($ln)&&preg_match('~^(?:vmess|vless|trojan|ss)://~i',$ln)):?><textarea readonly dir="ltr" rows="2"><?=e($ln)?></textarea><?=mwQrImage($ln)?><?php endif;endforeach;endif;?>
+<div class="service-actions">
+<?php foreach(['revoke'=>'🔗 قطع لینک قبلی و دریافت لینک جدید','delete'=>'🗑 حذف کانفیگ'] as $act=>$label):if($act==='revoke'&&($botState['renewConfigLinkState']??'off')!=='on')continue;?>
+<details><summary class="button danger"><?=e($label)?></summary><p><?=$act==='delete'?'اشتراک و حجم و زمان باقی‌مانده برای همیشه حذف می‌شوند؛ مبلغی بازگردانده نمی‌شود.':'لینک قبلی و دسترسی‌های وابسته به آن ممکن است از کار بیفتند.'?></p><form method="post" class="action-form"><?=csrf()?><input type="hidden" name="action" value="<?=e($act)?>"><input type="hidden" name="value" value="<?=e($liveOrder['id'])?>"><input type="hidden" name="confirm" value="yes"><button class="button danger" type="submit">تأیید <?=e($label)?></button></form></details>
+<?php endforeach;?></div>
 <div class="buttons"><?=actionForm('auto_on',(string)$liveOrder['id'],'فعال‌سازی تمدید خودکار','button secondary')?><?=actionForm('auto_off',(string)$liveOrder['id'],'غیرفعال‌سازی تمدید خودکار','button secondary')?></div>
 </article>
 <?php if($renewPlans||$volumePlans||$dayPlans):?><div class="section-title"><h2>تمدید و افزایش</h2></div><div class="grid three">
