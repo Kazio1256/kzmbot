@@ -3103,31 +3103,44 @@ if(preg_match('/^changePaymentKeys(bankAccount|holderName)$/D',(string)($userInf
     sendMessage($mainValues['change_bot_settings_message'],getGateWaysKeys());
     setUser();
 }
-if(($data == "agentsList" || preg_match('/^nextAgentList(\d+)/',$data,$match)) && (kzmIsManager())){
-    $keys = getAgentsList($match[1]??0);
-    if($keys != null) editText($message_id,$mainValues['agents_list'], $keys);
-    else alert("نماینده ای یافت نشد");
+if(($data === 'agentsList' || preg_match('/^nextAgentList(\d+)$/D',(string)$data,$match)) && kzmIsManager()){
+    setUser(); editText($message_id,$mainValues['agents_list'],getAgentsList($data==='agentsList'?0:(int)$match[1])); exit;
 }
-if(preg_match('/^agentDetails(\d+)/',$data,$match) && (kzmIsManager())){
-    $userDetail = bot('getChat',['chat_id'=>$match[1]])->result;
-    $userUserName = $userDetail->username;
-    $fullName = $userDetail->first_name . " " . $userDetail->last_name;
-
-    editText($message_id,str_replace("AGENT-NAME", $fullName, $mainValues['agent_details']), getAgentDetails($match[1]));
+if($data==='searchAgentById' && kzmIsManager()){
+    setUser('searchAgentById'); delMessage(); sendMessage('آیدی عددی نماینده را ارسال کنید.',$cancelKey,null); exit;
 }
-if(preg_match('/^removeAgent(\d+)/',$data,$match) && (kzmIsManager())){
-    $stmt = $connection->prepare("UPDATE `users` SET `is_agent` = 0 WHERE `userid` = ?");
-    $stmt->bind_param("i", $match[1]);
-    $stmt->execute();
-    $stmt->close();
-    kzmRAuditSafe('remove_agent',(string)$match[1]);
-    
-    alert($mainValues['agent_deleted_successfuly']);
-    $keys = getAgentsList();
-    if($keys != null) editKeys($keys);
-    else editKeys(json_encode(['inline_keyboard'=>[[['text'=>$buttonValues['back_button'],'callback_data'=>"managePanel"]]]]));
+if(($userInfo['step']??'')==='searchAgentById' && kzmIsManager() && isset($update->message->text) && $text!==$buttonValues['cancel'] && !str_starts_with(trim($text),'/')){
+    $id=strtr(trim($text),array_combine(preg_split('//u','۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩',-1,PREG_SPLIT_NO_EMPTY),str_split('01234567890123456789')));
+    $profile=preg_match('/^[1-9][0-9]{0,15}$/D',$id)?kzmAgentProfile($id):null;
+    if(!$profile){sendMessage('نماینده‌ای با این آیدی یافت نشد. دوباره آیدی عددی را ارسال کنید.',$cancelKey,null);exit;}
+    setUser(); sendMessage('نماینده پیدا شد.',$removeKeyboard,null); sendMessage($profile['text'],$profile['keys'],null); exit;
 }
-if(preg_match('/^agentPercentDetails(\d+)/',$data,$match) && (kzmIsManager())){
+if(preg_match('/^agentDetails(\d+)$/D',(string)$data,$match) && kzmIsManager()){
+    $profile=kzmAgentProfile($match[1]); if(!$profile){alert('نماینده یافت نشد.');exit;}
+    editText($message_id,$profile['text'],$profile['keys']);exit;
+}
+if(preg_match('/^agentSalesDetails(\d+)$/D',(string)$data,$match) && kzmIsManager()){
+    $row=kzmAgentRow($match[1]); if(!$row){alert('نماینده یافت نشد.');exit;}
+    $keys=json_decode(getAgentDetails($match[1]),true); array_pop($keys['inline_keyboard']);
+    $keys['inline_keyboard'][]=[['text'=>$buttonValues['back_button'],'callback_data'=>'agentDetails'.$match[1]]];
+    editText($message_id,str_replace('AGENT-NAME',(string)$row['name'],$mainValues['agent_details']),json_encode($keys));exit;
+}
+if(preg_match('/^removeAgent(\d+)$/D',(string)$data,$match) && kzmIsManager()){
+    $row=kzmAgentRow($match[1]); if(!$row){alert('نماینده یافت نشد.');exit;}
+    editText($message_id,'حذف '. $row['name'].' از لیست همکاری؟ حساب کاربری و اشتراک‌ها حذف نمی‌شوند.',json_encode(['inline_keyboard'=>[
+        [['text'=>'حذف از لیست همکاری','callback_data'=>'removeAgentConfirm'.$match[1]]],
+        [['text'=>'انصراف','callback_data'=>'agentDetails'.$match[1]]]
+    ]]));exit;
+}
+if(preg_match('/^removeAgentConfirm(\d+)$/D',(string)$data,$match) && kzmIsManager()){
+    $stmt=$connection->prepare('UPDATE users SET is_agent=0 WHERE userid=? AND is_agent=1');
+    $stmt->bind_param('s',$match[1]);$stmt->execute();$changed=$stmt->affected_rows;$stmt->close();
+    if($changed===1) kzmRAuditSafe('remove_agent',(string)$match[1]);
+    alert($changed===1?$mainValues['agent_deleted_successfuly']:'نماینده یافت نشد.');
+    editText($message_id,$mainValues['agents_list'],getAgentsList());exit;
+}
+if(preg_match('/^agentPercentDetails(\d+)$/D',$data,$match) && (kzmIsManager())){
+    if(!kzmAgentRow($match[1])){alert("نماینده یافت نشد.");exit;}
     $stmt = $connection->prepare("SELECT * FROM `users` WHERE `userid` = ?");
     $stmt->bind_param('i',$match[1]);
     $stmt->execute();
@@ -3270,12 +3283,13 @@ if(preg_match('/^removePercentOfAgent(?<type>Server|Plan)(?<agentId>\d+)_(?<serv
     editText($message_id, str_replace("AGENT-NAME", $userName, $mainValues['agent_discount_settings']), getAgentDiscounts($match['agentId']));
 }
 if(preg_match('/^editAgentDiscount(Server|Plan|Normal)(\d+)_(.*)/',$data,$match) && (kzmIsManager())){
+    if(!kzmAgentRow($match[2])){alert("نماینده یافت نشد.");exit;}
     delMessage();
     $rewardCfg=kzmRSettings();
     sendMessage('درصد تخفیف (۰ تا ۵۰). '.($rewardCfg['agent_club']?'حداقل پایه عمومی همکاری: '.$rewardCfg['agent_base'].'٪':'درصد اختصاصی شما بدون پاداش باشگاه اعمال می‌شود.'),$cancelKey);
     setUser($data);
 }
-if(preg_match('/^editAgentDiscount(Server|Plan|Normal)(\d+)_(.*)/',$userInfo['step'],$match) && (kzmIsManager()) && $text != $buttonValues['cancel']){
+if(preg_match('/^editAgentDiscount(Server|Plan|Normal)(\d+)_(.*)/',$userInfo['step'],$match) && (kzmIsManager()) && isset($update->message->text) && $text != $buttonValues['cancel']){
     if(preg_match('/^(?:[0-9]|[1-4][0-9]|50)$/D',(string)$text)){
         $stmt = $connection->prepare("SELECT * FROM `users` WHERE `userid` = ?");
         $stmt->bind_param('i',$match[2]);
@@ -3283,6 +3297,8 @@ if(preg_match('/^editAgentDiscount(Server|Plan|Normal)(\d+)_(.*)/',$userInfo['st
         $info = $stmt->get_result()->fetch_assoc();
         $stmt->close();
         
+        if(!$info || (int)$info['is_agent']!==1){setUser();sendMessage("نماینده یافت نشد.",$removeKeyboard,null);exit;}
+        $userName=(string)$info['name'];
         $discountInfo = json_decode($info['discount_percent'],true);
         if($match[1] == "Server") $discountInfo['servers'][$match[3]] = $text;
         elseif($match[1] == "Plan") $discountInfo['plans'][$match[3]] = $text;
@@ -3291,7 +3307,7 @@ if(preg_match('/^editAgentDiscount(Server|Plan|Normal)(\d+)_(.*)/',$userInfo['st
         
         sendMessage($mainValues['saved_successfuly'],$removeKeyboard);
         
-        $stmt = $connection->prepare("UPDATE `users` SET `discount_percent` = ? WHERE `userid` = ?");
+        $stmt = $connection->prepare("UPDATE `users` SET `discount_percent` = ? WHERE `userid` = ? AND is_agent=1");
         $stmt->bind_param("si", $text, $match[2]);
         $stmt->execute();
         $stmt->close();

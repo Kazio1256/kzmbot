@@ -143,6 +143,7 @@ function kzmAppleAdmin(bool $edit=true): void {
         kzmAppleKey('تغییر قیمت آماده | '.kzmApplePriceLabel('random'),'kzmApple:price:random'),
         kzmAppleKey('هزینه راه‌اندازی ایمیل | '.kzmRMoney(kzmApplePrice('email')),'kzmApple:price:email'),
         kzmAppleKey('📦 سفارش‌ها و پرداخت‌ها','kzmApple:queue'),
+        kzmAppleKey('🗑 پاکسازی کامل سفارش‌ها و پرداخت‌ها','kzmApple:cleanOrders','danger'),
         kzmAppleKey('🔎 فروشگاه','kzmApple:menu','success'),
         kzmAppleKey($buttonValues['back_button'],'managePanel','danger')
     ],$edit);
@@ -395,7 +396,8 @@ function kzmAppleArchive(string $kind,int $cutoff): int {
     kzmRequirePaymentSchema();
     $connection->begin_transaction();
     try {
-        $rows=kzmRRows("SELECT id FROM pays WHERE type='APPLE_ID' AND id<=? ORDER BY id FOR UPDATE",'i',$cutoff);
+        $rows=kzmRRows("SELECT id,state FROM pays WHERE type='APPLE_ID' AND id<=? ORDER BY id FOR UPDATE",'i',$cutoff);
+        foreach($rows as $r)if(!in_array($r['state'],['pending','have_sent','declined','cancelled','approved','paid','paid_with_wallet'],true))throw new DomainException('ابتدا پرداخت‌های در حال پردازش یا نامطمئن را تعیین تکلیف کنید.');
         $ids=array_map(fn($r)=>(int)$r['id'],$rows);
         $deleted=0;
         foreach(array_chunk($ids,200) as $chunk){
@@ -470,9 +472,7 @@ function kzmAppleAdminQueue(bool $all=false,bool $archived=false,string $notice=
     if(!$archived){
         $rows[]=kzmAppleKey($all?'⏳ فقط نیازمند اقدام':'📚 همه سفارش‌ها',$all?'kzmApple:queue':'kzmApple:queueAll');
         $rows[]=kzmAppleKey('💳 پرداخت‌ها','kzmApple:payments');
-        $rows[]=kzmAppleKey('🗑 حذف کامل سفارش‌ها و پرداخت‌ها','kzmApple:cleanOrders','danger');
-        $rows[]=kzmAppleKey('🗑 پاکسازی کامل سوابق پرداخت اپل آیدی','kzmApple:cleanPayments','danger');
-        $rows[]=kzmAppleKey('🗑 حذف دائمی پرداخت‌های در انتظار','kzmApple:deleteUnpaid','danger');
+        $rows[]=kzmAppleKey('🗑 پاکسازی کامل سفارش‌ها و پرداخت‌ها','kzmApple:cleanOrders','danger');
     }else $rows[]=kzmAppleKey('🔙 سفارش‌ها','kzmApple:queueAll','danger');
     $rows[]=kzmAppleKey('👤 جستجو با آیدی کاربر','kzmApple:findUser');
     $rows[]=kzmAppleKey('🔙 مدیریت اپل آیدی','kzmApple:admin','danger');
@@ -484,8 +484,7 @@ function kzmAppleAdminPayments(bool $archived=false,string $notice=''): void {
     $rows=[];
     foreach($payments as $p)$rows[]=kzmAppleKey('#'.$p['id'].' | '.kzmAppleStatus($p).' | '.kzmRMoney((int)$p['price']),'kzmApple:manage:'.$p['hash_id']);
     if(!$archived){
-        $rows[]=kzmAppleKey('🗑 پاکسازی کامل سوابق پرداخت اپل آیدی','kzmApple:cleanPayments','danger');
-        $rows[]=kzmAppleKey('🗑 حذف دائمی پرداخت‌های در انتظار','kzmApple:deleteUnpaid','danger');
+        $rows[]=kzmAppleKey('🗑 پاکسازی کامل سفارش‌ها و پرداخت‌ها','kzmApple:cleanOrders','danger');
     }else $rows[]=kzmAppleKey('🔙 پرداخت‌ها','kzmApple:payments','danger');
     $rows[]=kzmAppleKey('🔙 سفارش‌ها','kzmApple:queueAll','danger');
     kzmAppleShow(($notice!==''?$notice."\n\n":'').($payments?($archived?'📚 پرداخت‌های بایگانی‌شده':'💳 آخرین ۲۰ پرداخت'):'پرداختی در این بخش نیست.'),$rows);

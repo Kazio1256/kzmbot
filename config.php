@@ -439,7 +439,7 @@ function getMainKeys(){
     $digitalVisible = function_exists('kzmDigitalVisible') && kzmDigitalVisible();
     $shopRows = [];
     $firstRow = [];
-    if ($digitalVisible) $firstRow[] = ['text'=>'🤖 خرید هوش مصنوعی','callback_data'=>'kd:ai','style'=>'success'];
+    if ($digitalVisible) $firstRow[] = ['text'=>'🤖 خرید اکانت هوش مصنوعی','callback_data'=>'kd:ai','style'=>'success'];
     if ($appleVisible) $firstRow[] = ['text'=>str_replace('🍏','🍎',($buttonValues['apple_store']??'🍎 خرید اپل آیدی')),'callback_data'=>'kzmApple:menu','style'=>'success'];
     if ($firstRow) $shopRows[] = $firstRow;
     if ($digitalVisible) {
@@ -755,48 +755,44 @@ function checkSpam(){
         $stmt->close();
     }else return null;
 }
+function kzmAgentRow($id){
+    global $connection;
+    $stmt=$connection->prepare("SELECT userid,name FROM users WHERE is_agent=1 AND userid=? LIMIT 1");
+    $stmt->bind_param('s',$id); $stmt->execute();
+    $row=$stmt->get_result()->fetch_assoc(); $stmt->close(); return $row;
+}
 function getAgentsList($offset = 0){
-    global $connection, $mainValues, $buttonValues;
-    $limit = 15;
-    
-    $stmt = $connection->prepare("SELECT * FROM `users` WHERE `is_agent` = 1 LIMIT ? OFFSET ?");
-    $stmt->bind_param('ii', $limit, $offset);
-    $stmt->execute();
-    $agentList = $stmt->get_result();
-    $stmt->close();
-    
-    $keys = array();
-    if($agentList->num_rows == 0 && $offset == 0) return null;
-    
-    $keys[] = [['text'=>"حذف",'callback_data'=>"wizwizch"],['text'=>"درصد تخفیف",'callback_data'=>"wizwizch"],['text'=>"تاریخ نمایندگی",'callback_data'=>"wizwizch"],['text'=>"اسم نماینده",'callback_data'=>"wizwizch"],['text'=>"آیدی عددی",'callback_data'=>"wizwizch"]];
-    if($agentList->num_rows > 0){
-        while($row = $agentList->fetch_assoc()){
-            $userId = $row['userid'];
-            
-            $userDetail = bot('getChat',['chat_id'=>$userId])->result;
-            $userUserName = $userDetail->username;
-            $fullName = $userDetail->first_name . " " . $userDetail->last_name;
-            $joinedDate = jdate("Y-m-d H:i",$row['agent_date']);
-
-            $keys[] = [['text'=>"❌",'callback_data'=>"removeAgent" . $userId],['text'=>"⚙️",'callback_data'=>"agentPercentDetails" . $userId],['text'=>$joinedDate,'callback_data'=>"wizwizch"],['text'=>$fullName,'callback_data'=>"agentDetails" . $userId],['text'=>$userId,'callback_data'=>"agentDetails" . $userId]];
-        }
+    global $connection, $buttonValues;
+    $limit=15; $offset=max(0,(int)$offset); $fetch=$limit+1;
+    $stmt=$connection->prepare("SELECT userid,name FROM users WHERE is_agent=1 ORDER BY userid LIMIT ? OFFSET ?");
+    $stmt->bind_param('ii',$fetch,$offset); $stmt->execute();
+    $rows=$stmt->get_result()->fetch_all(MYSQLI_ASSOC); $stmt->close();
+    if(!$rows && $offset>0) return getAgentsList(0);
+    $keys=[[['text'=>'🔍 جستجو با آیدی عددی','callback_data'=>'searchAgentById']]];
+    $keys[]=[['text'=>'اسم نماینده','callback_data'=>'wizwizch'],['text'=>'آیدی عددی','callback_data'=>'wizwizch']];
+    foreach(array_slice($rows,0,$limit) as $row){
+        $id=(string)$row['userid']; $name=trim((string)$row['name']);
+        $keys[]=[['text'=>$name!==''?$name:'بدون نام','callback_data'=>'agentDetails'.$id],['text'=>$id,'callback_data'=>'agentDetails'.$id]];
     }
-    if($offset == 0 && $limit <= $agentList->num_rows)
-        $keys[] = [
-            ['text'=>" »» صفحه بعدی »»",'callback_data'=>"nextAgentList" . ($offset + $limit)]
-            ];
-    elseif($limit <= $agentList->num_rows)
-        $keys[] = [
-            ['text'=>" »» صفحه بعدی »»",'callback_data'=>"nextAgentList" . ($offset + $limit)],
-            ['text'=>" «« صفحه قبلی ««",'callback_data'=>"nextAgentList" . ($offset - $limit)]
-            ];
-    elseif($offset != 0)
-        $keys[] = [
-            ['text'=>" «« صفحه قبلی ««",'callback_data'=>"nextAgentList" . ($offset - $limit)]
-            ];
-            
-    $keys[] = [['text' => $buttonValues['back_button'], 'callback_data' => "managePanel"]];
+    if(!$rows) $keys[]=[['text'=>'نماینده‌ای یافت نشد','callback_data'=>'wizwizch']];
+    $nav=[];
+    if($offset>0) $nav[]=['text'=>'« صفحه قبلی','callback_data'=>'nextAgentList'.max(0,$offset-$limit)];
+    if(count($rows)>$limit) $nav[]=['text'=>'صفحه بعدی »','callback_data'=>'nextAgentList'.($offset+$limit)];
+    if($nav) $keys[]=$nav;
+    $keys[]=[['text'=>$buttonValues['back_button'],'callback_data'=>'managePanel']];
     return json_encode(['inline_keyboard'=>$keys]);
+}
+function kzmAgentProfile($id){
+    global $buttonValues;
+    $row=kzmAgentRow($id); if(!$row) return null;
+    $name=trim((string)$row['name']);
+    return ['text'=>"👤 مدیریت نماینده\n\nنام: ".($name!==''?$name:'بدون نام')."\nآیدی عددی: ".$id,
+        'keys'=>json_encode(['inline_keyboard'=>[
+            [['text'=>'⚙️ تغییر درصد تخفیف','callback_data'=>'agentPercentDetails'.$id]],
+            [['text'=>'📊 آمار فروش','callback_data'=>'agentSalesDetails'.$id]],
+            [['text'=>'🗑 حذف از لیست همکاری','callback_data'=>'removeAgent'.$id]],
+            [['text'=>$buttonValues['back_button'],'callback_data'=>'agentsList']]
+        ]])];
 }
 function getAgentDiscounts($agentId){
     global $connection, $mainValues, $buttonValues, $botState;
@@ -848,7 +844,7 @@ function getAgentDiscounts($agentId){
     }
     if($botState['agencyPlanDiscount']=="on")$keys[] = [['text' => "افزودن تخفیف پلن", 'callback_data' => "addDiscountPlanAgent" . $agentId]];
     else $keys[] = [['text' => "افزودن تخفیف سرور", 'callback_data' => "addDiscountServerAgent" . $agentId]];
-    $keys[] = [['text' => $buttonValues['back_button'], 'callback_data' => "agentsList"]];
+    $keys[] = [['text' => $buttonValues['back_button'], 'callback_data' => "agentDetails" . $agentId]];
     return json_encode(['inline_keyboard'=>$keys]);
 }
 function getServerConfigKeys($serverId,$offset=0){

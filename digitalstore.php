@@ -287,7 +287,7 @@ function kzmDigitalPlanAdmin(int $id): void {
 }
 function kzmDigitalAdmin(): void {
     $mode=['off'=>'خاموش','test'=>'آزمایشی (فقط مدیران)','on'=>'روشن'][kzmDigitalMode()]??'خاموش';
-    $rows=[kzmDigitalKey('وضعیت فروش | '.$mode,'mode'),kzmDigitalKey('💵 مدیریت نرخ دلار','rate'),kzmDigitalKey('📦 سوابق فروش و رسیدها','queue')];
+    $rows=[kzmDigitalKey('وضعیت فروش | '.$mode,'mode'),kzmDigitalKey('💵 مدیریت نرخ دلار','rate'),kzmDigitalKey('📦 سوابق فروش و رسیدها','queue'),kzmDigitalKey('🗑 پاکسازی کامل سفارش‌ها و پرداخت‌ها','cleanAsk','danger')];
     foreach(kzmDigitalCategories() as $cat=>$title)$rows[]=kzmDigitalKey($title,'acat:'.$cat);
     $rows[]=[['text'=>'🔙 بازگشت','callback_data'=>'managePanel','style'=>'danger']];
     kzmDigitalShow("⚙️ مدیریت خدمات دلاری\n".kzmDigitalRateText(kzmDigitalConfig()),$rows);
@@ -386,6 +386,41 @@ function kzmDigitalInvoice(array $p,bool $edit=true,string $notice=''): void {
     $rows[]=kzmDigitalMainBack();
     kzmDigitalShow($msg.($notice!==''?"\n\n".$notice:''),$rows,$edit);
 }
+function kzmDigitalArchiveConfirm(string $kind): void {
+    if(!kzmIsManager()||!in_array($kind,['orders','payments'],true))throw new DomainException('دسترسی ندارید.');
+    $info=kzmRRows("SELECT COUNT(*) AS n,MAX(id) AS last_id FROM pays WHERE type='DIGITAL_STORE'")[0]??[];
+    $n=(int)($info['n']??0);
+    $rows=[];
+    if($n>0)$rows[]=kzmDigitalKey('🗑 تأیید حذف دائمی '.$n.' مورد','clean:'.(int)$info['last_id'],'danger');
+    $rows[]=kzmDigitalKey('🔙 بازگشت','queue','danger');
+    kzmDigitalShow($n>0?"🗑 حذف کامل سوابق خدمات دلاری\nتعداد: ".$n."\n\nتمام فاکتورها و رسیدهای ثبت‌شده، حتی در انتظار تأیید، حذف می‌شوند. ابتدا فروش را متوقف کنید و از پایان پردازش پرداخت‌ها مطمئن شوید. موجودی کیف پول تغییر نمی‌کند. حذف قابل برگشت نیست.":"سابقه‌ای برای حذف وجود ندارد.",$rows);
+}
+function kzmDigitalArchive(string $kind,int $cutoff): int {
+    global $connection,$botState;
+    if(!kzmIsManager()||$cutoff<1||!in_array($kind,['orders','payments'],true))throw new DomainException('درخواست معتبر نیست.');
+    if(($botState['digitalStoreEnabled']??'off')!=='off')throw new DomainException('ابتدا فروش خدمات دلاری را غیرفعال کنید و سپس پاکسازی را انجام دهید.');
+    kzmRequirePaymentSchema();
+    $connection->begin_transaction();
+    try {
+        $rows=kzmRRows("SELECT id,state FROM pays WHERE type='DIGITAL_STORE' AND id<=? ORDER BY id FOR UPDATE",'i',$cutoff);
+        foreach($rows as $r)if(!in_array($r['state'],['pending','have_sent','declined','cancelled','approved','paid','paid_with_wallet'],true))throw new DomainException('ابتدا پرداخت‌های در حال پردازش یا نامطمئن را تعیین تکلیف کنید.');
+        $ids=array_map(fn($r)=>(int)$r['id'],$rows);
+        $deleted=0;
+        foreach(array_chunk($ids,200) as $chunk){
+            $marks=implode(',',array_fill(0,count($chunk),'?'));
+            $types=str_repeat('i',count($chunk));
+            kzmDigitalExec("DELETE FROM kzm_payment_log WHERE pay_id IN ($marks)",$types,...$chunk);
+            kzmDigitalExec("DELETE FROM kzm_digital_orders WHERE pay_id IN ($marks)",$types,...$chunk);
+            $n=kzmDigitalExec("DELETE FROM pays WHERE type='DIGITAL_STORE' AND id IN ($marks)",$types,...$chunk);
+            if($n!==count($chunk))throw new RuntimeException('Digital cleanup conflict');
+            $deleted+=$n;
+        }
+        $connection->commit();
+        return $deleted;
+    }catch(Throwable $e){$connection->rollback();throw $e;}
+}
+
+
 function kzmDigitalOrders(bool $admin=false,int $page=0): void {
     $page=max(0,min(1000,$page));$offset=$page*15;
     $sql="SELECT p.hash_id,p.id,p.user_id,p.state,p.price,p.kzm_reward_gross,d.title AS digital_title,d.status AS digital_status,d.expires_at,d.card_issued_at
@@ -394,6 +429,7 @@ function kzmDigitalOrders(bool $admin=false,int $page=0): void {
         kzmRRows($sql.' AND p.user_id=? ORDER BY p.id DESC LIMIT 16 OFFSET ?','si',(string)$GLOBALS['from_id'],$offset);
     $rows=[];foreach(array_slice($list,0,15) as $p)$rows[]=kzmDigitalKey(($admin?'#'.$p['id'].' | ':'').$p['digital_title'].' | '.kzmDigitalStatus($p),($admin?'manage:':'detail:').$p['hash_id']);
     $nav=kzmDigitalNav($admin?'queue':'orders',$page,count($list)>15);if($nav)$rows[]=$nav;
+    if($admin)$rows[]=kzmDigitalKey('🗑 پاکسازی کامل سفارش‌ها و پرداخت‌ها','cleanAsk','danger');
     $rows[]=$admin?kzmDigitalKey('🔙 مدیریت خدمات دلاری','admin','danger'):kzmDigitalMainBack();
     kzmDigitalShow($list?'🧾 سوابق خرید خدمات دلاری':'هنوز سفارشی وجود ندارد.',$rows);
 }
@@ -543,7 +579,7 @@ function kzmDigitalDispatch(): void {
     if($input&&preg_match('/^\/start(?:\s|$|@)/D',(string)$text)){setUser();return;}
     $op=$action?explode(':',substr((string)$data,3)):[];
     $manager=kzmIsManager();
-    $adminOps=['admin','mode','setmode','rate','api','manual','nobask','nob','refresh','acat','plan','add','edit','toggle','delask','del','queue','receipt'];
+    $adminOps=['admin','mode','setmode','rate','api','manual','nobask','nob','refresh','acat','plan','add','edit','toggle','delask','del','queue','receipt','cleanAsk','clean'];
     if(($input&&preg_match('/^kd(?:Add:|Edit:|API$|Manual$)/D',$step)||$action&&in_array($op[0],$adminOps,true))&&!$manager)kzmStop('دسترسی ندارید.');
     if($action&&in_array($op[0],['approve','reject','manage'],true)&&!receiptOperator())kzmStop('دسترسی ندارید.');
     try{
@@ -627,6 +663,8 @@ function kzmDigitalDispatch(): void {
             case 'del': $p=kzmDigitalPlan($id);kzmDigitalExec('DELETE FROM kzm_digital_plans WHERE id=?','i',$id);kzmDigitalList($p['category'],0,true);break;
             case 'buy': if(!$id||$page<1)throw new DomainException('پلن معتبر نیست.');kzmDigitalInvoice(kzmDigitalNewOrder($id,$page));break;
             case 'orders': kzmDigitalOrders(false,ctype_digit($arg)?(int)$arg:0);break;
+            case 'cleanAsk': kzmDigitalArchiveConfirm('orders');break;
+            case 'clean': $n=kzmDigitalArchive('orders',$id);kzmDigitalShow('✅ '.$n.' مورد برای همیشه حذف شد.',[kzmDigitalKey('🔙 بازگشت','queue','danger')]);break;
             case 'queue': kzmDigitalOrders(true,ctype_digit($arg)?(int)$arg:0);break;
             case 'detail': kzmDigitalInvoice(kzmDigitalOrder($arg,$uid));break;
             case 'wallet': kzmDigitalOrder($arg,$uid);kzmDigitalPay($arg,'wallet');break;
