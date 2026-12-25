@@ -124,11 +124,11 @@ function kzmRStats($uid,$cfg,$agent=false) {
     $cutoff=time()-kzmRWindow($cfg,$agent)*86400;
     return kzmRRows("SELECT COUNT(*) AS n,
         COALESCE(SUM(amount),0) AS spend,
-        COALESCE(SUM(kind IN ('buy','renew','apple')),0) AS main_count,
+        COALESCE(SUM(kind IN ('buy','renew')),0) AS main_count,
         COALESCE(SUM(kind IN ('day','volume')),0) AS extra_count,
         MIN(UNIX_TIMESTAMP(completed_at)) AS oldest
         FROM kzm_reward_sales WHERE user_id=? AND completed_at>FROM_UNIXTIME(?)
-        AND kind<>'digital' AND voided_at IS NULL AND amount>0 AND amount>=?",'sii',(string)$uid,$cutoff,kzmRMinAmount($cfg,$agent))[0];
+        AND kind NOT IN ('apple','digital') AND voided_at IS NULL AND amount>0 AND amount>=?",'sii',(string)$uid,$cutoff,kzmRMinAmount($cfg,$agent))[0];
 }
 function kzmRBase($u,$cfg,$plan=0,$server=0) {
     global $botState;
@@ -235,7 +235,7 @@ function kzmRAuditSafe($action,$detail) {
 function kzmRCoupon($rowId,$code,$expectedType) {
     global $connection,$from_id;
     // Reject digital coupons before any transaction or discount counter update.
-    if($expectedType==='DIGITAL_STORE')kzmStop('خدمات دلاری شامل کد تخفیف نیستند.');
+    if(in_array($expectedType,['APPLE_ID','DIGITAL_STORE'],true))kzmStop('فاکتور قابل تغییر نیست.');
     $tx=false;
     try {
         $connection->begin_transaction();$tx=true;
@@ -249,11 +249,6 @@ function kzmRCoupon($rowId,$code,$expectedType) {
                 throw new DomainException('این فاکتور قابل تغییر نیست.');
         }
         if ($p['kzm_reward_gross']===null) throw new DomainException('فاکتور قدیمی است؛ لطفاً فاکتور جدید بسازید.');
-        if ($expectedType==='APPLE_ID') {
-            $a=kzmRRows('SELECT initial_net FROM appleid_orders WHERE pay_id=? FOR UPDATE','i',(int)$rowId);
-            if (count($a)!==1 || (int)$p['price']<(int)$a[0]['initial_net'])
-                throw new DomainException('برای این سفارش قبلاً کد تخفیف اعمال شده است.');
-        }
         $gross=(int)$p['kzm_reward_gross'];
         $rows=kzmRRows("SELECT * FROM discounts WHERE hash_id=? AND (expire_date>? OR expire_date=0) AND (expire_count>0 OR expire_count=-1) FOR UPDATE",'si',(string)$code,time());
         if (count($rows)!==1) throw new DomainException('کد تخفیف معتبر نیست.');
@@ -343,9 +338,9 @@ function kzmRLeaderboard($agent,$cfg) {
     // non-banned users; duplicates in legacy users are collapsed by minimum id.
     $cutoff=time()-kzmRWindow($cfg,$agent)*86400;
     $rows=kzmRRows("SELECT u.userid,u.name,u.is_agent,u.discount_percent,a.n,a.spend,a.main_count,a.extra_count
-        FROM (SELECT user_id,COUNT(*) n,SUM(amount) spend,SUM(kind IN ('buy','renew','apple')) main_count,
+        FROM (SELECT user_id,COUNT(*) n,SUM(amount) spend,SUM(kind IN ('buy','renew')) main_count,
         SUM(kind IN ('day','volume')) extra_count FROM kzm_reward_sales
-        WHERE completed_at>FROM_UNIXTIME(?) AND kind<>'digital' AND voided_at IS NULL AND amount>0 AND amount>=? GROUP BY user_id) a
+        WHERE completed_at>FROM_UNIXTIME(?) AND kind NOT IN ('apple','digital') AND voided_at IS NULL AND amount>0 AND amount>=? GROUP BY user_id) a
         JOIN users u ON u.id=(SELECT MIN(x.id) FROM users x WHERE x.userid=a.user_id)
         WHERE (u.is_agent=1)=? AND u.step<>'banned' AND u.isAdmin=0 AND u.userid<>?",'iiis',$cutoff,kzmRMinAmount($cfg,$agent),$agent?1:0,(string)$admin);
     foreach($rows as &$row)$row['r']=kzmRCalc($row,$row,$cfg);
@@ -432,7 +427,7 @@ function kzmRHistory() {
     $cfg=kzmRSettings();
     if (kzmRFixedAgent($userInfo,$cfg) && !kzmRPrivateManager()) kzmStop('باشگاه همکاران غیرفعال است؛ تخفیف اختصاصی شما ثابت است.');
     $window=kzmRWindow($cfg,(int)($userInfo['is_agent']??0)===1);
-    $rows=kzmRRows("SELECT *,UNIX_TIMESTAMP(completed_at) AS completed_epoch FROM kzm_reward_sales WHERE user_id=? AND kind<>'digital' ORDER BY completed_at DESC,pay_id DESC LIMIT 10",'s',(string)$from_id);
+    $rows=kzmRRows("SELECT *,UNIX_TIMESTAMP(completed_at) AS completed_epoch FROM kzm_reward_sales WHERE user_id=? AND kind NOT IN ('apple','digital') ORDER BY completed_at DESC,pay_id DESC LIMIT 10",'s',(string)$from_id);
     $lines=['<b>📜 آخرین ۱۰ خرید ثبت‌شده</b>'];
     $labels=['buy'=>'خرید','renew'=>'تمدید','day'=>'افزایش زمان','volume'=>'افزایش حجم','apple'=>'اپل آیدی','digital'=>'خدمات دلاری'];
     foreach($rows as $row) {
@@ -592,9 +587,9 @@ function kzmRFindUser($uid,$edit=true,$back='kzmRAdmin') {
     $sales=kzmRRows("SELECT COUNT(*) AS total,COALESCE(SUM(amount),0) AS paid,
         COALESCE(SUM(CASE WHEN gross IS NOT NULL AND gross>=amount THEN gross-amount ELSE 0 END),0) AS savings,
         COALESCE(SUM(gross IS NULL),0) AS unknown
-        FROM kzm_reward_sales WHERE user_id=? AND kind<>'digital' AND voided_at IS NULL",'s',(string)$uid)[0];
+        FROM kzm_reward_sales WHERE user_id=? AND kind NOT IN ('apple','digital') AND voided_at IS NULL",'s',(string)$uid)[0];
     $recent=kzmRRows("SELECT pay_id,kind,amount,completed_at FROM kzm_reward_sales
-        WHERE user_id=? AND kind<>'digital' AND voided_at IS NULL ORDER BY completed_at DESC,pay_id DESC LIMIT 5",'s',(string)$uid);
+        WHERE user_id=? AND kind NOT IN ('apple','digital') AND voided_at IS NULL ORDER BY completed_at DESC,pay_id DESC LIMIT 5",'s',(string)$uid);
     $username=trim((string)($u['username']??''));
     if(preg_match('/^[A-Za-z0-9_]{5,32}$/D',$username))$username='@'.$username;
     if($username==='' || $username==='ندارد')$username='ثبت نشده';
@@ -1042,7 +1037,7 @@ function kzmReferralEnsureSchema(): void {
 
 // Referral eligibility is intentionally separate from customer-club sale kinds.
 function kzmReferralEligibleType(string $type): bool {
-    return in_array($type,['BUY_SUB','RENEW_ACCOUNT','RENEW_SCONFIG','APPLE_ID'],true);
+    return in_array($type,['BUY_SUB','RENEW_ACCOUNT','RENEW_SCONFIG'],true);
 }
 
 // Called inside the existing payment-claim transaction. Snapshot the configured
@@ -1300,6 +1295,9 @@ function kzmPaymentClaim($hash, $method, $typePattern, $localFinalizer=null) {
 
         // The digital quote and card-instruction lock are checked AGAIN inside
         // the transaction that owns the pays row, before any wallet debit.
+        if ($p['type']==='APPLE_ID' && $method==='wallet' && !kzmDigitalFullPrice($p)) {
+            $connection->rollback();$tx=false;kzmStop('لطفاً فاکتور جدید بگیرید.');
+        }
         if ($p['type']==='DIGITAL_STORE') {
             $digital=kzmRRows('SELECT expires_at,card_issued_at,status FROM kzm_digital_orders WHERE pay_id=? FOR UPDATE','i',(int)$p['id']);
             if(count($digital)!==1 || $digital[0]['status']!=='awaiting_payment' ||
@@ -1600,7 +1598,7 @@ function kzmRNotifyResolvedSale($payId,$uid) {
     // This path is used only when a manager has conclusively verified delivery
     // and committed a review-required order as successful.
     try {
-        $sale=kzmRRows("SELECT amount FROM kzm_reward_sales WHERE pay_id=? AND user_id=? AND kind<>'digital' AND voided_at IS NULL AND amount>0",'is',(int)$payId,(string)$uid);
+        $sale=kzmRRows("SELECT amount FROM kzm_reward_sales WHERE pay_id=? AND user_id=? AND kind NOT IN ('apple','digital') AND voided_at IS NULL AND amount>0",'is',(int)$payId,(string)$uid);
         if(count($sale)!==1)return;
         $users=kzmRRows('SELECT is_agent,discount_percent FROM users WHERE userid=?','s',(string)$uid);
         if(count($users)!==1)return;
@@ -1689,7 +1687,7 @@ function ownerSaleReport($uid,$price,$kind,$method,$remark='', $volume=null,$day
                 $lines[]='💵 درآمد این فروش: '.$money($sale[0]['amount']);
                 $cfg=kzmRSettings();
                 $ru=kzmRRows('SELECT is_agent,discount_percent FROM users WHERE userid=?','s',(string)$uid);
-                if(count($ru)===1 && $sale[0]['kind']!=='digital') {
+                if(count($ru)===1 && !in_array($sale[0]['kind'],['apple','digital'],true)) {
                     $rs=kzmRCalc($ru[0],kzmRStats($uid,$cfg,(int)$ru[0]['is_agent']===1),$cfg);
                     $lines[]=($rs['agent'] && empty($cfg['agent_club'])?'🤝 تخفیف عمومی ثابت همکار: ':'🎯 تخفیف عمومی خرید بعدی: ').$rs['rate'].'٪ | '.kzmRLevel($rs,$cfg);
                     kzmRSendNextDiscount($uid,$payment['id'],$cfg,$rs,$sale[0]['amount']);

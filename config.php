@@ -439,7 +439,7 @@ function getMainKeys(){
     $digitalVisible = function_exists('kzmDigitalVisible') && kzmDigitalVisible();
     $shopRows = [];
     $firstRow = [];
-    if ($digitalVisible) $firstRow[] = ['text'=>'🤖 خرید اکانت هوش مصنوعی','callback_data'=>'kd:ai','style'=>'success'];
+    if ($digitalVisible) $firstRow[] = ['text'=>'🤖 خرید هوش مصنوعی','callback_data'=>'kd:ai','style'=>'success'];
     if ($appleVisible) $firstRow[] = ['text'=>str_replace('🍏','🍎',($buttonValues['apple_store']??'🍎 خرید اپل آیدی')),'callback_data'=>'kzmApple:menu','style'=>'success'];
     if ($firstRow) $shopRows[] = $firstRow;
     if ($digitalVisible) {

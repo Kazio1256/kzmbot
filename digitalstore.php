@@ -267,7 +267,7 @@ function kzmDigitalList(string $cat,int $page=0,bool $admin=false): void {
         if(!kzmDigitalEnabled())$message.="\n\nفروش فعلاً غیرفعال است.";
         elseif(!$valid)$message.="\n\nنرخ معتبر در دسترس نیست؛ لطفاً بعداً دوباره تلاش کنید.";
         elseif(!$plans)$message.="\n\nفعلاً پلن فعالی وجود ندارد.";
-        else $message.="\n\nقیمت‌ها به تومان است و این خدمات مشمول تخفیف یا پاداش خرید نیستند.";
+        else $message.="\n\nقیمت‌ها به تومان است.";
     }
     kzmDigitalShow($message,$rows);
 }
@@ -323,9 +323,6 @@ function kzmDigitalStatus(array $p): string {
 }
 function kzmDigitalOrderText(array $p,bool $internal=false): string {
     return kzmDigitalCategory($p['digital_category'])."\n".$p['digital_title'].($internal?"\n🧾 سفارش #".$p['id']:'')."\n".kzmDigitalStatus($p).
-        ((int)$p['kzm_reward_gross']>(int)$p['price']?
-            "\n🏷 قیمت اصلی فاکتور قبلی: ".kzmRMoney((int)$p['kzm_reward_gross']).
-            "\nتخفیف فاکتور قبلی: ".kzmRMoney((int)$p['kzm_reward_gross']-(int)$p['price']):'').
         "\n💳 مبلغ نهایی: ".kzmRMoney((int)$p['price']).
         ($internal?"\n💵 قیمت دلاری: ".kzmDigitalUSD((int)$p['usd_cents'])." | نرخ: ".kzmRMoney((int)$p['usd_rate'])."\nمنبع: ".kzmDigitalSourceLabel($p['rate_source']):'');
 }
@@ -377,7 +374,7 @@ function kzmDigitalInvoice(array $p,bool $edit=true,string $notice=''): void {
             $msg.="\n\nاگر مبلغ را واریز کرده‌اید، همان رسید را ارسال کنید.";
         }elseif(!kzmDigitalFullPrice($p)){
             $rows[]=kzmDigitalKey('🔄 دریافت فاکتور جدید','cat:'.$p['digital_category']);
-            $msg.="\n\nاین فاکتور قدیمی شامل تخفیف است و دیگر قابل پرداخت نیست؛ لطفاً فاکتور تازه بگیرید.";
+            $msg.="\n\nلطفاً فاکتور تازه بگیرید.";
         }elseif((int)$p['expires_at']>time()&&kzmDigitalEnabled()){
             if(($GLOBALS['botState']['walletState']??'')==='on')$rows[]=kzmDigitalKey('💰 پرداخت با کیف پول','wallet:'.$h,'success');
             if(($GLOBALS['botState']['cartToCartState']??'')==='on')$rows[]=kzmDigitalKey('💳 پرداخت کارت به کارت','card:'.$h,'success');
@@ -454,7 +451,7 @@ function kzmDigitalCardPrompt(string $hash,?string $cardId=null): void {
         if($p['state']!=='pending')throw new DomainException('سفارش قابل پرداخت نیست.');
         if((int)$p['card_issued_at']===0){
             kzmDigitalRequireSale();
-            if(!kzmDigitalFullPrice($p))throw new DomainException('فاکتور قدیمی شامل تخفیف است؛ لطفاً فاکتور جدید بگیرید.');
+            if(!kzmDigitalFullPrice($p))throw new DomainException('لطفاً فاکتور جدید بگیرید.');
             if((int)$p['expires_at']<=time()||($botState['cartToCartState']??'')!=='on')throw new DomainException('فاکتور منقضی یا پرداخت کارت به کارت غیرفعال است.');
             if(!preg_match('/^[0-9 -]{16,24}$/D',$card)||strlen(preg_replace('/\D/','',$card))!==16||$holder==='')throw new DomainException('اطلاعات کارت در تنظیمات تکمیل نشده.');
             if(kzmDigitalExec('UPDATE kzm_digital_orders SET card_issued_at=? WHERE pay_id=? AND card_issued_at=0','ii',time(),(int)$p['id'])!==1)
@@ -560,7 +557,7 @@ function kzmDigitalDispatch(): void {
             if(preg_match('/^kdCoupon:([a-f0-9]{24})$/D',$step,$m)){
                 // Clear a stale coupon prompt left by the previous version.
                 setUser();$p=kzmDigitalOrder($m[1],(string)$from_id);
-                kzmDigitalInvoice($p,false,'خدمات دلاری شامل کد تخفیف نیستند.');exit;
+                kzmDigitalInvoice($p,false);exit;
             }
             if($step==='kdManual'){
                 $v=kzmDigitalDigits((string)$text);$v=str_replace([',','٬'],'',$v);
@@ -636,7 +633,7 @@ function kzmDigitalDispatch(): void {
             case 'card': kzmDigitalCardPrompt($arg);break;
             case 'coupon':
                 // Old inline buttons cannot create a discount or consume a coupon.
-                kzmDigitalInvoice(kzmDigitalOrder($arg,$uid),true,'خدمات دلاری شامل کد تخفیف نیستند.');break;
+                kzmDigitalInvoice(kzmDigitalOrder($arg,$uid),true);break;
             case 'cancel':
                 $p=kzmDigitalOrder($arg,$uid);
                 if(kzmDigitalExec("UPDATE pays p JOIN kzm_digital_orders d ON d.pay_id=p.id SET p.state='cancelled' WHERE p.id=? AND p.user_id=? AND p.type='DIGITAL_STORE' AND p.state='pending' AND d.card_issued_at=0",'is',(int)$p['id'],$uid)!==1)throw new DomainException('این سفارش پس از نمایش شماره کارت یا ارسال رسید قابل لغو نیست.');

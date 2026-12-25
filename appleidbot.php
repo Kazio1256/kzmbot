@@ -176,8 +176,6 @@ function kzmAppleStatus(array $p): string {
 function kzmAppleOrderText(array $p,bool $internal=false): string {
     return '🍏 '.kzmAppleKind($p['apple_kind']).
         ($internal?"\n🧾 شماره داخلی پرداخت: #".$p['id']:'')."\n".kzmAppleStatus($p).
-        "\n🏷 قیمت اصلی: ".kzmRMoney((int)$p['kzm_reward_gross']).
-        "\n🎁 تخفیف: ".kzmRMoney(max(0,(int)$p['kzm_reward_gross']-(int)$p['price'])).
         "\n💳 مبلغ نهایی: ".kzmRMoney((int)$p['price']);
 }
 // One invoice per Telegram update. No service is provisioned or money deducted here.
@@ -189,7 +187,7 @@ function kzmAppleNewOrder(string $kind): array {
     if($gross<=0) throw new DomainException('قیمت این محصول تنظیم نشده است.');
     $uid=(string)$from_id;$event=(string)($update->update_id??'');
     if(!preg_match('/^[0-9]{1,19}$/D',$event)) throw new DomainException('درخواست معتبر نیست.');
-    $net=kzmRPrice($gross);$tx=false;
+    $net=$gross;$tx=false;
     try {
         $connection->begin_transaction();$tx=true;
         $u=kzmRRows('SELECT userid FROM users WHERE userid=? FOR UPDATE','s',$uid);
@@ -212,10 +210,9 @@ function kzmAppleInvoice(array $p,bool $edit=true,string $notice=''): void {
     if($p['state']!=='pending') {kzmAppleCustomerDetail($p,$edit);return;}
     $hash=$p['hash_id'];$rows=[];
     if(kzmAppleEnabled(true)) {
-        if(($botState['walletState']??'')==='on')$rows[]=kzmAppleKey('💰 پرداخت با کیف پول','kzmApple:wallet:'.$hash,'success');
+        if(kzmDigitalFullPrice($p)&&($botState['walletState']??'')==='on')$rows[]=kzmAppleKey('💰 پرداخت با کیف پول','kzmApple:wallet:'.$hash,'success');
         if(($botState['cartToCartState']??'')==='on')$rows[]=kzmAppleKey('💳 پرداخت کارت به کارت','kzmApple:card:'.$hash,'success');
-        if(!kzmRFixedAgent($userInfo) && (int)$p['price']===(int)$p['initial_net'])
-            $rows[]=kzmAppleKey('🎁 وارد کردن کد تخفیف','kzmApple:coupon:'.$hash);
+        if(!kzmDigitalFullPrice($p))$rows[]=kzmAppleKey('🔄 دریافت فاکتور جدید','kzmApple:menu');
     }
     $rows[]=kzmAppleKey('❌ لغو سفارش','kzmApple:cancel:'.$hash,'danger');
     $rows[]=kzmAppleKey($buttonValues['back_button'],'kzmApple:menu','danger');
@@ -271,8 +268,6 @@ function kzmAppleCloseLegacy(string $hash): bool {
         kzmRRecord((int)$p['id']);kzmReferralSettle((int)$p['id']);
         $connection->commit();$tx=false;
     }catch(Throwable $e){if($tx)$connection->rollback();throw $e;}
-    try{kzmReferralNotify((int)$p['id'],microtime(true)+12);}catch(Throwable $ignored){}
-    kzmRNotifyResolvedSale((int)$p['id'],(string)$p['user_id']);
     return true;
 }
 function kzmAppleNotifyManagers(array $p,string $title): bool {
@@ -310,8 +305,6 @@ function kzmAppleAfterPaid(string $hash): void {
         $ok=kzmAppleNotifyManagers($p,'💳 گزارش پرداخت اپل آیدی');
         kzmAppleExec('UPDATE kzm_payment_log SET report_status=? WHERE pay_id=?','si',$ok?'sent':'uncertain',(int)$p['id']);
     }catch(Throwable $ignored){}
-    try{kzmReferralNotify((int)$p['id'],microtime(true)+12);}catch(Throwable $ignored){}
-    kzmRNotifyResolvedSale((int)$p['id'],(string)$p['user_id']);
 }
 function kzmApplePay(string $hash,string $method): void {
     global $from_id,$message_id,$chat_id;
@@ -553,10 +546,7 @@ function kzmAppleDispatch(): void {
             }
             if(preg_match('/^kzmAppleReceipt:([a-f0-9]{24})$/D',$step,$m)){kzmAppleSubmitReceipt($m[1]);exit;}
             if(preg_match('/^kzmAppleCoupon:([a-f0-9]{24})$/D',$step,$m)){
-                kzmAppleRequireSale();$p=kzmAppleOrder($m[1],$uid);
-                if(kzmRFixedAgent($userInfo))throw new DomainException('تخفیف همکار ثابت است.');
-                $coupon=trim((string)$text);if($coupon===''||strlen($coupon)>100)throw new DomainException('کد تخفیف معتبر نیست.');
-                $r=kzmRCoupon((int)$p['id'],$coupon,'APPLE_ID');setUser();kzmAppleInvoice(kzmAppleOrder($m[1],$uid),false,$r['message']);exit;
+                setUser();kzmAppleInvoice(kzmAppleOrder($m[1],$uid),false);exit;
             }
             if($step==='kzmAppleFindUser'){
                 $id=trim((string)$text);if(!preg_match('/^[1-9][0-9]{0,18}$/D',$id))throw new DomainException('آیدی عددی معتبر وارد کنید.');
@@ -628,9 +618,7 @@ function kzmAppleDispatch(): void {
                     case 'wallet':kzmApplePay($hash,'wallet');break;
                     case 'card':kzmAppleCardPrompt($p);break;
                     case 'coupon':
-                        kzmAppleRequireSale();
-                        if($p['state']!=='pending'||(int)$p['price']!==(int)$p['initial_net']||kzmRFixedAgent($userInfo))throw new DomainException('کد تخفیف قابل اعمال نیست.');
-                        setUser('kzmAppleCoupon:'.$hash);kzmAppleShow('کد تخفیف را ارسال کنید.',[kzmAppleKey('🔙 برگشت','kzmApple:detail:'.$hash,'danger')]);break;
+                        setUser();kzmAppleInvoice($p);break;
                     case 'cancel':kzmAppleCancel($p);break;
                     case 'collect':kzmAppleCustomerDetail($p);break;
                     case 'approve':kzmApplePay($hash,'card');break;
