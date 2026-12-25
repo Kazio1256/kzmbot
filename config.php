@@ -427,7 +427,7 @@ $cancelKey=json_encode(['keyboard'=>[
 ],'resize_keyboard'=>true]);
 $removeKeyboard = json_encode(['remove_keyboard'=>true]);
 
-// Store selection: one full-width button per row.
+// Store selection: full-width VPN, paired digital shops, then wallet/support.
 function getMainKeys(){
     global $buttonValues;
     $mainKeys = [
@@ -435,21 +435,24 @@ function getMainKeys(){
         [['text'=>$buttonValues['sharj'],'callback_data'=>'increaseMyWallet']],
         [['text'=>'📨 پشتیبانی','url'=>'https://t.me/configsupporter']],
     ];
-    // Customers see Apple only after a manager enables the completed store.
-    if (is_file(__DIR__.'/appleidbot.php') && (kzmIsManager() || ($GLOBALS['botState']['appleStoreEnabled']??'off')==='on'))
-        array_splice($mainKeys,1,0,[[['text'=>str_replace('🍏','🍎',($buttonValues['apple_store']??'🍎 خرید اپل آیدی')),'callback_data'=>'kzmApple:menu','style'=>'success']]]);
-    if (function_exists('kzmDigitalVisible') && kzmDigitalVisible()) {
-        // Put all new shops directly beneath Apple (or below VPN if Apple is off).
-        $insertAt=1;
-        if (($mainKeys[1][0]['callback_data']??'')==='kzmApple:menu') $insertAt=2;
-        array_splice($mainKeys,$insertAt,0,[
-            [['text'=>'🤖 خرید اکانت هوش مصنوعی','callback_data'=>'kd:ai','style'=>'success']],
-            [['text'=>'💎 خرید پرمیوم تلگرام','callback_data'=>'kd:cat:premium','style'=>'success']],
-            [['text'=>'⭐ خرید استارز تلگرام','callback_data'=>'kd:cat:stars','style'=>'success']],
-            [['text'=>'🎵 خرید اکانت موزیک','callback_data'=>'kd:music','style'=>'success']],
-            [['text'=>'📱 شماره مجازی','callback_data'=>'kd:virtual','style'=>'success']]
-        ]);
+    $appleVisible = is_file(__DIR__.'/appleidbot.php') && (kzmIsManager() || ($GLOBALS['botState']['appleStoreEnabled']??'off')==='on');
+    $digitalVisible = function_exists('kzmDigitalVisible') && kzmDigitalVisible();
+    $shopRows = [];
+    $firstRow = [];
+    if ($digitalVisible) $firstRow[] = ['text'=>'🤖 خرید اکانت هوش مصنوعی','callback_data'=>'kd:ai','style'=>'success'];
+    if ($appleVisible) $firstRow[] = ['text'=>str_replace('🍏','🍎',($buttonValues['apple_store']??'🍎 خرید اپل آیدی')),'callback_data'=>'kzmApple:menu','style'=>'success'];
+    if ($firstRow) $shopRows[] = $firstRow;
+    if ($digitalVisible) {
+        $shopRows[] = [
+            ['text'=>'⭐ خرید استارز تلگرام','callback_data'=>'kd:cat:stars','style'=>'success'],
+            ['text'=>'💎 خرید پرمیوم تلگرام','callback_data'=>'kd:cat:premium','style'=>'success']
+        ];
+        $shopRows[] = [
+            ['text'=>'📱 شماره مجازی','callback_data'=>'kd:virtual','style'=>'success'],
+            ['text'=>'🎵 خرید اکانت موزیک','callback_data'=>'kd:music','style'=>'success']
+        ];
     }
+    array_splice($mainKeys,1,0,$shopRows);
     if(kzmIsManager()) $mainKeys[] = [['text'=>"مدیریت ربات ⚙️",'callback_data'=>"managePanel"]];
     return kzmStyleReplyMarkup(['inline_keyboard'=>$mainKeys]);
 }
