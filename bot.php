@@ -2867,26 +2867,37 @@ if ($warningAction!==null) {
 // === KZM simplified account naming (standard + custom single purchases) ===
 function kzmNameStep($step) {
     $step=(string)$step;
-    if(preg_match('/^enterAccountName([1-9][0-9]*)_([0-9]+)_(none|normal|one)(?::([a-f0-9]{12}))?$/D',$step,$m))
-        return ['plan'=>(int)$m[1],'cat'=>(int)$m[2],'type'=>$m[3],'nonce'=>$m[4]??'','custom'=>false];
-    if(preg_match('/^enterCustomPlanName([1-9][0-9]*)_([0-9]+)_([1-9][0-9]*)_([1-9][0-9]*)_(none|normal|one)(?::([a-f0-9]{12}))?$/D',$step,$m))
-        return ['plan'=>(int)$m[1],'cat'=>(int)$m[2],'type'=>$m[5],'nonce'=>$m[6]??'','custom'=>true];
+    if(preg_match('/^enterAccountName([1-9][0-9]*)_([0-9]+)_(none|normal|one)(?::([a-f0-9]{12})(:choose)?)?$/D',$step,$m))
+        return ['plan'=>(int)$m[1],'cat'=>(int)$m[2],'type'=>$m[3],'nonce'=>$m[4]??'','choose'=>!empty($m[5]),'custom'=>false];
+    if(preg_match('/^enterCustomPlanName([1-9][0-9]*)_([0-9]+)_([1-9][0-9]*)_([1-9][0-9]*)_(none|normal|one)(?::([a-f0-9]{12})(:choose)?)?$/D',$step,$m))
+        return ['plan'=>(int)$m[1],'cat'=>(int)$m[2],'type'=>$m[5],'nonce'=>$m[6]??'','choose'=>!empty($m[7]),'custom'=>true];
     return null;
 }
+function kzmNameChoiceMessage($nonce,$error='') {
+    sendMessage(($error!==''?$error."\n\n":'').'روش انتخاب نام اشتراک خود را انتخاب کنید.',json_encode(['inline_keyboard'=>[
+        [['text'=>'✏️ انتخاب نام دستی','callback_data'=>'buyManualName:'.$nonce,'style'=>'success']],
+        [['text'=>'🎲 انتخاب نام اتومات','callback_data'=>'buyRandomName:'.$nonce,'style'=>'primary']]
+    ]],JSON_UNESCAPED_UNICODE),null);
+}
 function kzmNamePrompt($step,$error='') {
-    // A nonce binds each Telegram button to the current purchase, not an old message.
     $base=explode(':',(string)$step,2)[0];
     $nonce=bin2hex(random_bytes(6));
-    $state=$base.':'.$nonce;
+    $state=$base.':'.$nonce.':choose';
     if(!kzmNameStep($state)) kzmStop('درخواست خرید معتبر نیست.');
     setUser($state);
-    $msg=($error!==''?$error."\n\n":'')."✏️ یک نام برای اشتراک خود وارد کنید بین (۳ تا ۲۰ کاراکتر) و همه کاراکتر ها مجاز میباشد .\n\n"
-        ."مثال: kazem0912\n\n"
-        ."اگه حوصله نداری دکمه زیرو بزن 😅";
-    sendMessage($msg,json_encode(['inline_keyboard'=>[
-        [['text'=>'🎲 انتخاب نام تصادفی','callback_data'=>'buyRandomName:'.$nonce]],
+    kzmNameChoiceMessage($nonce,$error);
+}
+function kzmNameManualMessage($nonce,$error='',$edit=false) {
+    global $message_id;
+    $msg=($error!==''?kzmREscape($error)."\n\n":'')."<b>✏️ یک نام برای اشتراک خود انتخاب و ارسال کنید بین (۳ تا ۲۰ کاراکتر) و تمام حروف انگلیسی و کاراکتر ها مجاز میباشد . \n\nمثال : kazem0912\n\nاگر اسم تکراری و یا غیر انگلیسی انتخاب کنید اسم اتومات انتخاب میشود.</b>";
+    $keys=json_encode(['inline_keyboard'=>[
         [['text'=>'انصراف از خرید','callback_data'=>'buyCancelName:'.$nonce]]
-    ]],JSON_UNESCAPED_UNICODE),null);
+    ]],JSON_UNESCAPED_UNICODE);
+    if($edit){
+        $res=editText($message_id,$msg,$keys,'HTML');
+        if(!empty($res->ok))return;
+    }
+    sendMessage($msg,$keys,'HTML');
 }
 function kzmNameNormalize($input) {
     $input=trim((string)$input);
@@ -2921,10 +2932,10 @@ function kzmNameAllocate($input,$uid,$server,$automatic=false) {
     }
     throw new DomainException('انتخاب نام یکتا موقتاً ممکن نیست؛ دوباره تلاش کنید.');
 }
-function kzmNameClaim($step) {
+function kzmNameClaim($step,$next='none') {
     global $from_id;
     // Atomic single-use selection: parallel clicks cannot both consume a prompt.
-    $s=kzmSql("UPDATE users SET step='none' WHERE userid=? AND step=?",'ss',(string)$from_id,(string)$step);
+    $s=kzmSql("UPDATE users SET step=? WHERE userid=? AND step=?",'sss',(string)$next,(string)$from_id,(string)$step);
     $n=$s->affected_rows;$s->close();
     if($n!==1)kzmStop('این درخواست قبلاً پردازش شده یا منقضی شده است.');
 }
@@ -2933,11 +2944,11 @@ function kzmNameDispatch() {
     $callback=isset($update->callback_query);
     $step=(string)($userInfo['step']??'');
     $state=kzmNameStep($step);
-    $isAction=$callback&&preg_match('/^buy(?:Random|Cancel)Name:/D',(string)$data);
+    $isAction=$callback&&preg_match('/^buy(?:Manual|Random|Cancel)Name:/D',(string)$data);
     if(!$isAction&&($callback||!$state||!isset($update->message->text)))return false;
     if((string)$chat_id!==(string)$from_id||($chat_type??'private')!=='private')kzmStop('لطفاً در گفتگوی خصوصی ربات اقدام کنید.');
     if($isAction) {
-        if(!preg_match('/^buy(Random|Cancel)Name:([a-f0-9]{12})$/D',$data,$m)||!$state||$state['nonce']===''||!hash_equals($state['nonce'],$m[2]))
+        if(!preg_match('/^buy(Manual|Random|Cancel)Name:([a-f0-9]{12})$/D',$data,$m)||!$state||$state['nonce']===''||!hash_equals($state['nonce'],$m[2]))
             kzmStop('این گزینه منقضی شده است؛ لطفاً پلن را دوباره انتخاب کنید.');
         if($m[1]==='Cancel'){
             kzmNameClaim($step);delMessage();
@@ -2949,14 +2960,29 @@ function kzmNameDispatch() {
     }
     if(($botState['sellState']??'')!=='on'&&!kzmIsManager())kzmStop('فروش موقتاً غیرفعال است.');
     if($state['type']==='one'&&(int)($userInfo['is_agent']??0)!==1&&!kzmIsManager())kzmStop('این گزینه مخصوص همکاران است.');
+    // Text before choosing a mode must never create a purchase.
+    if(!$isAction && $state['choose']){
+        kzmNameChoiceMessage($state['nonce']);exit;
+    }
+    if($isAction && $m[1]==='Manual'){
+        if(!$state['choose'])kzmStop('این گزینه منقضی شده است.');
+        // Rotate the nonce and atomically enter manual input; old buttons are invalid.
+        $nonce=bin2hex(random_bytes(6));
+        kzmNameClaim($step,explode(':',$step,2)[0].':'.$nonce);
+        alert('');kzmNameManualMessage($nonce,'',true);exit;
+    }
     try{
         $p=kzmRRows('SELECT server_id FROM server_plans WHERE id=? AND catid=? AND active=1','ii',$state['plan'],$state['cat']);
         if(count($p)!==1)kzmStop('پلن فعال یافت نشد؛ لطفاً خرید را دوباره شروع کنید.');
-        $given=$text;
-        $name=kzmNameAllocate($given,$from_id,$p[0]['server_id'],$isAction);
+        $given=(string)$text;
+        // The Telegram flow uses a random name for any non-ASCII input.
+        // Leave the shared web checkout name normalization unchanged.
+        $automatic=$isAction || preg_match('/[^\x00-\x7F]/',$given)===1;
+        $name=kzmNameAllocate($given,$from_id,$p[0]['server_id'],$automatic);
     }catch(DomainException $e){
-        // Reoffer the random button beside validation feedback.
-        kzmNamePrompt($step,$e->getMessage());exit;
+        if($state['choose'])kzmNameChoiceMessage($state['nonce'],$e->getMessage());
+        else kzmNameManualMessage($state['nonce'],$e->getMessage());
+        exit;
     }catch(Throwable $e){
         error_log('KZM name selection: '.$e->getMessage());kzmStop('انتخاب نام موقتاً ممکن نیست.');
     }
@@ -4610,7 +4636,7 @@ if(!isset($update->callback_query) && (preg_match('/selectCustomPlanDay(?<planId
     kzmNamePrompt("enterCustomPlanName" . $match['planId'] . "_" . $match['categoryId'] . "_" . $match['accountCount'] . "_" . $text . "_" . $match['buyType']);
     exit;
 }
-if($kzmNameAccepted && preg_match('/^enterCustomPlanName(\d+)_(\d+)_(\d+)_(\d+)_(?<buyType>none|normal|one)(?::[a-f0-9]{12})?$/D',$userInfo['step'],$match) && ($botState['sellState']=="on" || kzmIsManager())){
+if($kzmNameAccepted && preg_match('/^enterCustomPlanName(\d+)_(\d+)_(\d+)_(\d+)_(?<buyType>none|normal|one)(?::[a-f0-9]{12}(?::choose)?)?$/D',$userInfo['step'],$match) && ($botState['sellState']=="on" || kzmIsManager())){
     $id = $match[1];
     $call_id = $match[2];
     $volume = $match[3];
@@ -4711,7 +4737,7 @@ if($data=="getTestAccount"){
 }
 $kzmPlanSelected=isset($update->callback_query) && preg_match('/^selectPlan(\d+)_(\d+)_(?<buyType>none|normal|one|much)$/D',$data,$match);
 $kzmPlanBulkInput=!isset($update->callback_query) && !$kzmNameAccepted && preg_match('/^selectPlan(\d+)_(\d+)_(?<buyType>much)$/D',$userInfo['step'],$bulkMatch);
-$kzmPlanNameInput=$kzmNameAccepted && preg_match('/^enterAccountName(\d+)_(\d+)_(?<buyType>none|normal|one)(?::[a-f0-9]{12})?$/D',$userInfo['step'],$nameMatch);
+$kzmPlanNameInput=$kzmNameAccepted && preg_match('/^enterAccountName(\d+)_(\d+)_(?<buyType>none|normal|one)(?::[a-f0-9]{12}(?::choose)?)?$/D',$userInfo['step'],$nameMatch);
 if(($kzmPlanSelected || $kzmPlanBulkInput || $kzmPlanNameInput) &&
     ($botState['sellState']=="on" || kzmIsManager()) && $text != $buttonValues['cancel']){
     if($kzmPlanBulkInput)$match=$bulkMatch;

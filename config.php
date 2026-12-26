@@ -56,6 +56,8 @@ function kzmButtonStyle($button, $buttonValues = []){
         return null;
     }
 
+    if (str_starts_with($callback,'buyManualName:')) return 'success';
+    if (str_starts_with($callback,'buyRandomName:')) return 'primary';
     // Navigation has priority over the destination: a "back" button may
     // use exactly the same callback_data as a green category or account.
     if (in_array($callback, ['mainMenu', 'managePanel'], true) ||
